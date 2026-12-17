@@ -7,7 +7,7 @@ import {
 } from "./google_auth";
 import { jsonResponse } from "./http";
 import { handleMacroFactorImport } from "./import_xlsx";
-import { logError } from "./log";
+import { logError, logInfo } from "./log";
 import { handleMcpEndpoint, handleMcpServerCard } from "./mcp";
 import {
   handleAuthorizationServerMetadata,
@@ -30,6 +30,17 @@ import {
   handleUpsertSavedMeal,
 } from "./sync";
 
+function getRefererHost(request: Request): string | null {
+  const raw = request.headers.get("Referer")?.trim();
+  if (!raw) return null;
+  try {
+    const host = new URL(raw).hostname.toLowerCase();
+    return host || null;
+  } catch {
+    return null;
+  }
+}
+
 const handler: ExportedHandler<Env> = {
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -38,15 +49,23 @@ const handler: ExportedHandler<Env> = {
     try {
       // Landing, Support & Privacy Policy pages
       if (path === "/" && request.method === "GET") {
+        logInfo("web_visit", { path: "/", refererHost: getRefererHost(request) });
         return renderLandingPage();
       }
       if (path === "/support" && request.method === "GET") {
+        logInfo("support_click", { path: "/support", refererHost: getRefererHost(request) });
         return renderSupportPage(env);
       }
       if (path === "/privacy" && request.method === "GET") {
         return renderPrivacyPage();
       }
       if (path === "/MacroSync.apk" && (request.method === "GET" || request.method === "HEAD")) {
+        if (request.method === "GET") {
+          logInfo("apk_download", {
+            path: "/MacroSync.apk",
+            refererHost: getRefererHost(request),
+          });
+        }
         return new Response(null, {
           status: 302,
           headers: {
