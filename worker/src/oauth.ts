@@ -24,8 +24,10 @@ export const VALID_SCOPES = ["macros:read", "macros:write"] as const;
 export const DEFAULT_SCOPE = "macros:read";
 export const SUPPORTED_GRANT_TYPES = ["authorization_code", "refresh_token"] as const;
 
-export const ACCESS_TOKEN_TTL_SECONDS = 3600; // 1 hour
+export const ACCESS_TOKEN_TTL_SECONDS = 6 * 3600; // 6 hours
 export const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600; // 30 days
+export const REFRESH_ROTATION_GRACE_SECONDS = 300; // 5 minutes
+export const MAX_GRACE_ACTIVE_TOKENS_PER_FAMILY = 3;
 export const AUTH_CODE_TTL_SECONDS = 300; // 5 minutes
 export const CSRF_TTL_SECONDS = 600; // 10 minutes
 const MAX_OAUTH_BODY_BYTES = 32 * 1024;
@@ -851,6 +853,111 @@ interface OAuthRefreshRow {
   replaced_by_hash: string | null;
 }
 
+async function handleRotatedOrRevokedRefreshToken(
+  env: Env,
+  publicBaseUrl: string,
+  tokenRow: OAuthRefreshRow,
+  nowIso: string,
+  nowMs: number,
+): Promise<Response> {
+  let graceEligible = false;
+  if (tokenRow.replaced_by_hash !== null && tokenRow.revoked_at !== null) {
+    const revokedMs = Date.parse(tokenRow.revoked_at);
+    if (Number.isFinite(revokedMs) && nowMs - revokedMs <= REFRESH_ROTATION_GRACE_SECONDS * 1000) {
+      const successor = await env.DB.prepare(
+        "SELECT * FROM oauth_refresh_tokens WHERE token_hash = ?",
+      )
+        .bind(tokenRow.replaced_by_hash)
+        .first<OAuthRefreshRow>();
+
+      if (
+        successor &&
+        successor.family_id === tokenRow.family_id &&
+        successor.client_id === tokenRow.client_id &&
+        successor.user_id === tokenRow.user_id &&
+        successor.revoked_at === null &&
+        successor.replaced_by_hash === null &&
+        successor.expires_at > nowIso
+      ) {
+        const countRow = await env.DB.prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM oauth_refresh_tokens
+           WHERE family_id = ? AND revoked_at IS NULL AND replaced_by_hash IS NULL`,
+        )
+          .bind(tokenRow.family_id)
+          .first<{ cnt: number }>();
+
+        if ((countRow?.cnt ?? 0) < MAX_GRACE_ACTIVE_TOKENS_PER_FAMILY) {
+          graceEligible = true;
+        }
+      }
+    }
+  }
+
+  if (graceEligible) {
+    const newAccess = await issueAccessToken(env, publicBaseUrl, {
+      userId: tokenRow.user_id,
+      clientId: tokenRow.client_id,
+      scope: tokenRow.scope,
+      resource: tokenRow.resource,
+    });
+    const newRefresh = `msr_${randomBase64Url(32)}`;
+    const newRefreshHash = await sha256Hex(newRefresh);
+    const newExpiresAt = new Date(nowMs + REFRESH_TOKEN_TTL_SECONDS * 1000).toISOString();
+
+    await env.DB.prepare("UPDATE oauth_refresh_tokens SET last_used_at = ? WHERE token_hash = ?")
+      .bind(nowIso, tokenRow.token_hash)
+      .run();
+
+    await env.DB.prepare(
+      `INSERT INTO oauth_refresh_tokens
+        (token_hash, family_id, client_id, user_id, scope, resource, expires_at, revoked_at, replaced_by_hash, last_used_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+    )
+      .bind(
+        newRefreshHash,
+        tokenRow.family_id,
+        tokenRow.client_id,
+        tokenRow.user_id,
+        tokenRow.scope,
+        tokenRow.resource,
+        newExpiresAt,
+        nowIso,
+        nowIso,
+      )
+      .run();
+
+    logWarn("oauth_refresh_grace_recovery", {
+      clientId: tokenRow.client_id,
+      familyId: tokenRow.family_id,
+    });
+
+    return jsonResponse(
+      {
+        access_token: newAccess,
+        token_type: "Bearer",
+        expires_in: ACCESS_TOKEN_TTL_SECONDS,
+        refresh_token: newRefresh,
+        scope: tokenRow.scope,
+      },
+      200,
+      { Pragma: "no-cache" },
+    );
+  }
+
+  // Reuse outside grace window or on revoked/consumed chain -> revoke entire token family
+  await env.DB.prepare(
+    "UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL",
+  )
+    .bind(nowIso, tokenRow.family_id)
+    .run();
+  logWarn("oauth_refresh_reuse_detected", {
+    clientId: tokenRow.client_id,
+    familyId: tokenRow.family_id,
+  });
+  return oauthError("invalid_grant", "Refresh token reuse detected; session revoked.");
+}
+
 export async function handleTokenEndpoint(request: Request, env: Env): Promise<Response> {
   if (request.method === "OPTIONS") {
     return corsPreflight();
@@ -871,7 +978,8 @@ export async function handleTokenEndpoint(request: Request, env: Env): Promise<R
 
   const publicBaseUrl = getPublicBaseUrl(request, env);
   const grantType = data.grant_type;
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
 
   if (grantType === "authorization_code") {
     const { code, client_id: clientId, redirect_uri: redirectUri, code_verifier: codeVerifier } = data;
@@ -1017,17 +1125,7 @@ export async function handleTokenEndpoint(request: Request, env: Env): Promise<R
     }
 
     if (tokenRow.revoked_at !== null || tokenRow.replaced_by_hash !== null) {
-      // Refresh token reuse detected -> revoke entire token family
-      await env.DB.prepare(
-        "UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL",
-      )
-        .bind(nowIso, tokenRow.family_id)
-        .run();
-      logWarn("oauth_refresh_reuse_detected", {
-        clientId: tokenRow.client_id,
-        familyId: tokenRow.family_id,
-      });
-      return oauthError("invalid_grant", "Refresh token reuse detected; session revoked.");
+      return handleRotatedOrRevokedRefreshToken(env, publicBaseUrl, tokenRow, nowIso, nowMs);
     }
 
     if (tokenRow.expires_at <= nowIso) {
@@ -1042,7 +1140,7 @@ export async function handleTokenEndpoint(request: Request, env: Env): Promise<R
     });
     const newRefresh = `msr_${randomBase64Url(32)}`;
     const newRefreshHash = await sha256Hex(newRefresh);
-    const newExpiresAt = new Date(Date.now() + REFRESH_TOKEN_TTL_SECONDS * 1000).toISOString();
+    const newExpiresAt = new Date(nowMs + REFRESH_TOKEN_TTL_SECONDS * 1000).toISOString();
 
     const rotateRes = await env.DB.prepare(
       `UPDATE oauth_refresh_tokens
@@ -1053,13 +1151,35 @@ export async function handleTokenEndpoint(request: Request, env: Env): Promise<R
       .run();
 
     if ((rotateRes.meta.changes ?? 0) === 0) {
+      const updatedRow = await env.DB.prepare(
+        "SELECT * FROM oauth_refresh_tokens WHERE token_hash = ?",
+      )
+        .bind(refreshHash)
+        .first<OAuthRefreshRow>();
+      if (updatedRow) {
+        return handleRotatedOrRevokedRefreshToken(env, publicBaseUrl, updatedRow, nowIso, nowMs);
+      }
       await env.DB.prepare(
         "UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL",
       )
         .bind(nowIso, tokenRow.family_id)
         .run();
+      logWarn("oauth_refresh_reuse_detected", {
+        clientId: tokenRow.client_id,
+        familyId: tokenRow.family_id,
+      });
       return oauthError("invalid_grant", "Refresh token reuse detected; session revoked.");
     }
+
+    // Revoke any unused sibling tokens in the family (leave replaced_by_hash NULL
+    // so unused siblings never get a grace window).
+    await env.DB.prepare(
+      `UPDATE oauth_refresh_tokens
+       SET revoked_at = ?
+       WHERE family_id = ? AND token_hash != ? AND revoked_at IS NULL`,
+    )
+      .bind(nowIso, tokenRow.family_id, refreshHash)
+      .run();
 
     await env.DB.prepare(
       `INSERT INTO oauth_refresh_tokens
