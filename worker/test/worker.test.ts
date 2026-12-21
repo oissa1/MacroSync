@@ -7,6 +7,12 @@ import {
   signHs256Jwt,
   verifyHs256Jwt,
 } from "../src/crypto";
+import {
+  buildNormalizedFoodKey,
+  matchesFuzzyText,
+  normalizeSearchText,
+  stemToken,
+} from "../src/food_search";
 import { getWebSession, validateOAuthNext } from "../src/google_auth";
 import { parseMacroFactorWorkbook } from "../src/import_xlsx";
 import worker from "../src/index";
@@ -5803,5 +5809,145 @@ describe("First-class brand & serving_label + /api/food-log endpoints", () => {
       name: "Greek Yogurt",
       brand: "Fage",
     });
+  });
+});
+
+describe("Fuzzy search & normalized/brand grouping in search_food_history", () => {
+  it("normalizes punctuation, stems plurals, preserves token multiplicity, and handles 1-edit typos", () => {
+    expect(normalizeSearchText("Trader Joe's Double-Double")).toBe("trader joes double double");
+    expect(stemToken("cookies")).toBe("cooky");
+    expect(stemToken("cookie")).toBe("cooky");
+    expect(stemToken("sandwiches")).toBe("sandwich");
+    expect(stemToken("fries")).toBe("fry");
+
+    // Multiplicity preserved: "double double" matches Double-Double variants, NOT Double ShackBurger
+    expect(matchesFuzzyText("double double", "Double-Double (No Spread)")).toBe(true);
+    expect(matchesFuzzyText("double double", "Double Double Protein Style")).toBe(true);
+    expect(matchesFuzzyText("double double", "Double-Double, Mustard Fried, Ketchup, No Spread")).toBe(true);
+    expect(matchesFuzzyText("double double", "Double ShackBurger")).toBe(false);
+
+    // Compound spacing & typo tolerance
+    expect(matchesFuzzyText("socal sandwich", "So Cal Sandwich Urbane Cafe (Extra Chicken)")).toBe(true);
+    expect(matchesFuzzyText("urban cafe", "Urbane Cafe")).toBe(true);
+    expect(matchesFuzzyText("in n out", "In-N-Out")).toBe(true);
+    expect(matchesFuzzyText("double double no spread", "Double-Double, Mustard Fried, Ketchup, No Spread")).toBe(true);
+
+    // Punctuation-only wildcard query must NOT match everything
+    expect(matchesFuzzyText("%_", "Double-Double In-N-Out")).toBe(false);
+
+    // Normalized base key strips parens, comma tails, and redundant brand prefix/suffix
+    const dd1 = buildNormalizedFoodKey("Double-Double (No Spread)", "In-N-Out");
+    const dd2 = buildNormalizedFoodKey("Double-Double, Mustard Fried, Ketchup, Pickles, No Spread", "In-N-Out");
+    const dd3 = buildNormalizedFoodKey("Double Double", "In-N-Out");
+    expect(dd1.key).toBe(dd2.key);
+    expect(dd2.key).toBe(dd3.key);
+    expect(dd1.cleanBaseName).toBe("Double-Double");
+
+    const uc1 = buildNormalizedFoodKey("SoCal Sandwich - Urbane Cafe", "Urbane Cafe");
+    const uc2 = buildNormalizedFoodKey("So Cal Sandwich Urbane Cafe (Extra Chicken No Aioli)", "Urbane Cafe");
+    expect(uc1.key).toBe(uc2.key);
+    expect(uc1.cleanBaseName).toBe("SoCal Sandwich");
+  });
+
+  it("supports normalized (with variants), exact, and brand grouping plus brand safety-net matching", async () => {
+    const env = createTestEnv();
+    const { accessToken } = await performOAuthFlow(env, "macros:read macros:write");
+    const nowIso = new Date().toISOString();
+    const userRow = await env.DB.prepare("SELECT id FROM users LIMIT 1").first<{ id: string }>();
+    const userId = userRow!.id;
+
+    // Seed In-N-Out Double-Double variants + Shake Shack Double ShackBurger + Urbane Cafe (1 unbranded safety-net row)
+    const rows = [
+      { id: "n1", date: "2026-12-01", name: "Double-Double (No Spread)", brand: "In-N-Out", cal: 540, p: 35, c: 39, f: 25 },
+      { id: "n2", date: "2026-12-02", name: "Double-Double (No Spread)", brand: "In-N-Out", cal: 540, p: 35, c: 39, f: 25 },
+      { id: "n3", date: "2026-12-03", name: "Double-Double", brand: "In-N-Out", cal: 670, p: 37, c: 39, f: 39 },
+      { id: "n4", date: "2026-12-04", name: "Double-Double, Mustard Fried, Ketchup, No Spread", brand: "In-N-Out", cal: 543, p: 34, c: 41, f: 27 },
+      { id: "n5", date: "2026-12-05", name: "Double Double Protein Style", brand: "In-N-Out", cal: 520, p: 33, c: 11, f: 39 },
+      { id: "n6", date: "2026-12-06", name: "Double ShackBurger", brand: "Shake Shack", cal: 790, p: 52, c: 25, f: 52 },
+      { id: "n7", date: "2026-12-07", name: "SoCal Sandwich - Urbane Cafe", brand: "Urbane Cafe", cal: 836, p: 79, c: 58, f: 32 },
+      { id: "n8", date: "2026-12-08", name: "So Cal Sandwich Urbane Cafe (Extra Chicken No Aioli)", brand: "Urbane Cafe", cal: 836, p: 79, c: 58, f: 32 },
+      { id: "n9", date: "2026-12-09", name: "Side Salad - Urbane Cafe", brand: null, cal: 24, p: 2, c: 4, f: 0 },
+    ];
+
+    for (const r of rows) {
+      await env.DB.prepare(
+        `INSERT INTO nutrition_entries
+           (user_id, id, date, start_time, end_time, name, brand, meal_type, calories, protein_g, carbs_g, fat_g, fiber_g, source_app, deleted, updated_at)
+         VALUES (?, ?, ?, ?, NULL, ?, ?, 'lunch', ?, ?, ?, ?, 0, 'com.omarissa.macrosync', 0, ?)`,
+      )
+        .bind(userId, r.id, r.date, `${r.date}T19:00:00Z`, r.name, r.brand, r.cal, r.p, r.c, r.f, nowIso)
+        .run();
+    }
+
+    const callSearch = async (args: Record<string, unknown>) => {
+      const res = await invoke(env, "/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "search_food_history", arguments: args },
+        }),
+      });
+      const json = (await res.json()) as {
+        result: { isError?: boolean; structuredContent: Record<string, unknown> };
+      };
+      expect(json.result.isError).toBe(false);
+      return json.result.structuredContent;
+    };
+
+    // 1. Default normalized rollup for "double double" (excludes Double ShackBurger & Double Double Protein Style is separate base name)
+    const normRes = await callSearch({ query: "double double" });
+    expect(normRes.groupBy).toBe("normalized");
+    expect(normRes.totalMatchingEntries).toBe(5); // 4 Double-Double + 1 Double Double Protein Style; NOT Shake Shack
+    const normFoods = normRes.foods as Array<{
+      name: string;
+      brand?: string;
+      timesLogged: number;
+      variants?: Array<{ name: string; timesLogged: number; avgCalories: number; avgFatGrams: number }>;
+    }>;
+    expect(normFoods[0]).toMatchObject({
+      name: "Double-Double",
+      brand: "In-N-Out",
+      timesLogged: 4,
+    });
+    expect(normFoods[0]!.variants).toBeDefined();
+    expect(normFoods[0]!.variants!.length).toBe(3);
+    const noSpreadVariant = normFoods[0]!.variants!.find((v) => v.name === "Double-Double (No Spread)");
+    const regularVariant = normFoods[0]!.variants!.find((v) => v.name === "Double-Double");
+    expect(noSpreadVariant).toMatchObject({ timesLogged: 2, avgCalories: 540, avgFatGrams: 25 });
+    expect(regularVariant).toMatchObject({ timesLogged: 1, avgCalories: 670, avgFatGrams: 39 });
+
+    // 2. Exact grouping keeps every variant separate without nested variants array
+    const exactRes = await callSearch({ query: "double double", groupBy: "exact" });
+    expect(exactRes.groupBy).toBe("exact");
+    expect(exactRes.uniqueFoods).toBe(4);
+    const exactFoods = exactRes.foods as Array<{ name: string; timesLogged: number; variants?: unknown }>;
+    expect(exactFoods[0]!.variants).toBeUndefined();
+    expect(exactFoods[0]).toMatchObject({ name: "Double-Double (No Spread)", timesLogged: 2 });
+
+    // 3. Brand filter with 1-edit typo ("urban cafe") + safety-net name matching (catches unbranded n9)
+    const brandFilterRes = await callSearch({ brand: "urban cafe" });
+    expect(brandFilterRes.totalMatchingEntries).toBe(3); // n7, n8, AND unbranded n9!
+
+    // 4. groupBy: "brand" ranks restaurants with top items in variants
+    const byBrandRes = await callSearch({ groupBy: "brand" });
+    expect(byBrandRes.groupBy).toBe("brand");
+    const brandGroups = byBrandRes.foods as Array<{
+      name: string;
+      brand?: string;
+      timesLogged: number;
+      variants?: Array<{ name: string; timesLogged: number }>;
+    }>;
+    expect(brandGroups[0]).toMatchObject({
+      name: "In-N-Out",
+      brand: "In-N-Out",
+      timesLogged: 5,
+    });
+    expect(brandGroups[0]!.variants?.[0]).toMatchObject({ name: "Double-Double", timesLogged: 4 });
   });
 });

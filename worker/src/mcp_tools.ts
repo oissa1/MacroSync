@@ -11,6 +11,11 @@ import {
   pickPreferredWeightForDate,
   TARGET_OVERRIDES_META_KEY,
 } from "./db";
+import {
+  buildNormalizedFoodKey,
+  matchesFuzzyText,
+  normalizeSearchText,
+} from "./food_search";
 import { logInfo } from "./log";
 import {
   addDays,
@@ -422,7 +427,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: "search_food_history",
     title: "Search Food History & Top Foods",
     description:
-      "Searches and aggregates item-level food log history across all time or a date range (combining Health Connect logs and imported MacroFactor Food Log items without double-counting, excluding daily-total summaries). Use this for questions like 'which foods did I eat the most?', 'how often did I eat X?', or top foods by calories/protein/fiber/sodium.",
+      "Searches and aggregates item-level food log history across all time or a date range (combining Health Connect logs and imported MacroFactor Food Log items without double-counting, excluding daily-total summaries). Uses fuzzy, punctuation- and plural-insensitive token matching. Use groupBy='normalized' (default) to roll up food variants (e.g. Double-Double with/without spread) while returning per-variant counts and avg macros in `variants`, groupBy='exact' for raw unmerged rows, or groupBy='brand' to rank restaurants/brands.",
     scope: "macros:read",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
@@ -432,12 +437,17 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         query: {
           type: "string",
           maxLength: 200,
-          description: "Optional case-insensitive substring filter on food name or brand. Omit to rank across all foods.",
+          description: "Optional fuzzy filter on food name and brand (hyphen/punctuation/plural/order insensitive, light typo tolerance). Omit to rank across all foods.",
         },
         brand: {
           type: "string",
           maxLength: 120,
-          description: "Optional case-insensitive substring filter on brand name.",
+          description: "Optional fuzzy filter matching restaurant/brand name (checks both `brand` and `name` as a safety net).",
+        },
+        groupBy: {
+          type: "string",
+          enum: ["normalized", "exact", "brand"],
+          description: "Grouping mode: 'normalized' (default, merges modifiers/hyphens/plurals with nested `variants` breakdown), 'exact' (strict exact name + brand), or 'brand' (rolls up by restaurant/brand with top items in `variants`).",
         },
         startDate: {
           type: "string",
@@ -2461,21 +2471,10 @@ export async function dispatchTool(
       }
 
       const sortBy = typeof args.sortBy === "string" ? args.sortBy : "count";
+      const groupBy: "normalized" | "exact" | "brand" =
+        args.groupBy === "exact" || args.groupBy === "brand" ? args.groupBy : "normalized";
       const limit = typeof args.limit === "number" ? args.limit : 25;
       const includeRecentEntries = args.includeRecentEntries === true;
-
-      const orderBySqlMap: Record<string, string> = {
-        count: "times_logged DESC, days_logged DESC, total_calories DESC",
-        days: "days_logged DESC, times_logged DESC, total_calories DESC",
-        calories: "total_calories DESC, times_logged DESC",
-        protein: "total_protein_g DESC, times_logged DESC",
-        carbs: "total_carbs_g DESC, times_logged DESC",
-        fat: "total_fat_g DESC, times_logged DESC",
-        fiber: "total_fiber_g DESC, times_logged DESC",
-        sodium: "total_sodium_mg DESC, times_logged DESC",
-        recent: "last_date DESC, times_logged DESC",
-      };
-      const orderBySql = orderBySqlMap[sortBy] ?? orderBySqlMap.count!;
 
       const dateClauses: string[] = [];
       const dateBindings: unknown[] = [];
@@ -2489,204 +2488,316 @@ export async function dispatchTool(
       }
       const dateSql = dateClauses.join(" ");
 
-      const escapeLike = (s: string) =>
-        s
-          .toLowerCase()
-          .replace(/\\/g, "\\\\")
-          .replace(/%/g, "\\%")
-          .replace(/_/g, "\\_");
-
-      const filterClauses: string[] = [];
-      const filterBindings: unknown[] = [];
-      if (rawQuery) {
-        const pattern = `%${escapeLike(rawQuery)}%`;
-        filterClauses.push("AND (LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(brand, '')) LIKE ? ESCAPE '\\')");
-        filterBindings.push(pattern, pattern);
-      }
-      if (rawBrand) {
-        filterClauses.push("AND LOWER(COALESCE(brand, '')) LIKE ? ESCAPE '\\'");
-        filterBindings.push(`%${escapeLike(rawBrand)}%`);
-      }
-      const querySql = filterClauses.join(" ");
-
-      const cteSql = `
-        WITH hc_dates AS (
-          SELECT DISTINCT date
-          FROM nutrition_entries
-          WHERE user_id = ? AND deleted = 0
-            AND id NOT LIKE 'mf-xlsx-%'
-            AND COALESCE(source_app, '') != 'macrofactor-xlsx'
-            ${dateSql}
-        ),
-        effective_foods AS (
-          SELECT *
-          FROM nutrition_entries
-          WHERE user_id = ? AND deleted = 0
-            AND id NOT LIKE 'mf-xlsx-daily-%'
-            ${dateSql}
-            AND (
-              (id NOT LIKE 'mf-xlsx-%' AND COALESCE(source_app, '') != 'macrofactor-xlsx')
-              OR date NOT IN (SELECT date FROM hc_dates)
-            )
-            ${querySql}
-        )`;
-      const cteBindings: unknown[] = [
-        userId,
-        ...dateBindings,
-        userId,
-        ...dateBindings,
-        ...filterBindings,
-      ];
-
-      const summaryPromise = env.DB.prepare(
-        `${cteSql}
-         SELECT
-           COUNT(*) AS total_entries,
-           COUNT(DISTINCT date) AS total_days,
-           COUNT(DISTINCT (LOWER(TRIM(name)) || char(31) || LOWER(TRIM(COALESCE(brand, ''))))) AS unique_foods,
-           MIN(date) AS earliest_date,
-           MAX(date) AS latest_date,
-           COALESCE(SUM(calories), 0) AS total_calories,
-           COALESCE(SUM(protein_g), 0) AS total_protein_g
-         FROM effective_foods`,
+      const effectiveRowsRes = await env.DB.prepare(
+        `WITH hc_dates AS (
+           SELECT DISTINCT date
+           FROM nutrition_entries
+           WHERE user_id = ? AND deleted = 0
+             AND id NOT LIKE 'mf-xlsx-%'
+             AND COALESCE(source_app, '') != 'macrofactor-xlsx'
+             ${dateSql}
+         ),
+         effective_foods AS (
+           SELECT id, date, start_time, name, brand, serving_label, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, source_app
+           FROM nutrition_entries
+           WHERE user_id = ? AND deleted = 0
+             AND id NOT LIKE 'mf-xlsx-daily-%'
+             ${dateSql}
+             AND (
+               (id NOT LIKE 'mf-xlsx-%' AND COALESCE(source_app, '') != 'macrofactor-xlsx')
+               OR date NOT IN (SELECT date FROM hc_dates)
+             )
+         )
+         SELECT * FROM effective_foods`,
       )
-        .bind(...cteBindings)
-        .first<{
-          total_entries: number;
-          total_days: number;
-          unique_foods: number;
-          earliest_date: string | null;
-          latest_date: string | null;
-          total_calories: number;
-          total_protein_g: number;
-        }>();
-
-      const foodsPromise = env.DB.prepare(
-        `${cteSql}
-         SELECT
-           LOWER(TRIM(name)) AS norm_name,
-           LOWER(TRIM(COALESCE(brand, ''))) AS norm_brand,
-           MAX(name) AS name,
-           MAX(brand) AS brand,
-           COUNT(*) AS times_logged,
-           COUNT(DISTINCT date) AS days_logged,
-           MIN(date) AS first_date,
-           MAX(date) AS last_date,
-           SUM(calories) AS total_calories,
-           AVG(calories) AS avg_calories,
-           SUM(protein_g) AS total_protein_g,
-           AVG(protein_g) AS avg_protein_g,
-           SUM(carbs_g) AS total_carbs_g,
-           AVG(carbs_g) AS avg_carbs_g,
-           SUM(fat_g) AS total_fat_g,
-           AVG(fat_g) AS avg_fat_g,
-           SUM(COALESCE(fiber_g, 0)) AS total_fiber_g,
-           AVG(COALESCE(fiber_g, 0)) AS avg_fiber_g,
-           SUM(COALESCE(sodium_mg, 0)) AS total_sodium_mg,
-           AVG(weight_g) AS avg_weight_g
-         FROM effective_foods
-         GROUP BY norm_name, norm_brand
-         ORDER BY ${orderBySql}
-         LIMIT ?`,
-      )
-        .bind(...cteBindings, limit)
+        .bind(userId, ...dateBindings, userId, ...dateBindings)
         .all<{
-          norm_name: string;
-          norm_brand: string;
+          id: string;
+          date: string;
+          start_time: string;
           name: string;
           brand: string | null;
-          times_logged: number;
-          days_logged: number;
-          first_date: string;
-          last_date: string;
-          total_calories: number;
-          avg_calories: number;
-          total_protein_g: number;
-          avg_protein_g: number;
-          total_carbs_g: number;
-          avg_carbs_g: number;
-          total_fat_g: number;
-          avg_fat_g: number;
-          total_fiber_g: number;
-          avg_fiber_g: number;
-          total_sodium_mg: number;
-          avg_weight_g: number | null;
+          serving_label: string | null;
+          calories: number;
+          protein_g: number;
+          carbs_g: number;
+          fat_g: number;
+          fiber_g: number | null;
+          weight_g: number | null;
+          sodium_mg: number | null;
+          source_app: string | null;
         }>();
 
-      const recentPromise = includeRecentEntries
-        ? env.DB.prepare(
-            `${cteSql}
-             SELECT id, date, start_time, name, brand, serving_label, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, source_app
-             FROM effective_foods
-             ORDER BY date DESC, start_time DESC
-             LIMIT ?`,
-          )
-            .bind(...cteBindings, limit)
-            .all<{
-              id: string;
-              date: string;
-              start_time: string;
-              name: string;
-              brand: string | null;
-              serving_label: string | null;
-              calories: number;
-              protein_g: number;
-              carbs_g: number;
-              fat_g: number;
-              fiber_g: number | null;
-              weight_g: number | null;
-              sodium_mg: number | null;
-              source_app: string | null;
-            }>()
-        : Promise.resolve(null);
+      const matchingRows = (effectiveRowsRes.results ?? []).filter((row) => {
+        if (rawQuery) {
+          if (!matchesFuzzyText(rawQuery, `${row.name} ${row.brand ?? ""}`)) {
+            return false;
+          }
+        }
+        if (rawBrand) {
+          const brandHit = row.brand ? matchesFuzzyText(rawBrand, row.brand) : false;
+          const nameHit = matchesFuzzyText(rawBrand, row.name);
+          if (!brandHit && !nameHit) {
+            return false;
+          }
+        }
+        return true;
+      });
 
-      const [summary, foodsRes, recentRes] = await Promise.all([
-        summaryPromise,
-        foodsPromise,
-        recentPromise,
-      ]);
+      const matchingDays = new Set<string>();
+      let earliestDate: string | null = null;
+      let latestDate: string | null = null;
+      let totalCalories = 0;
+      let totalProteinGrams = 0;
 
-      const foods = (foodsRes.results ?? []).map((f) => ({
-        name: f.name,
-        ...(f.brand ? { brand: f.brand } : {}),
-        timesLogged: Number(f.times_logged),
-        daysLogged: Number(f.days_logged),
-        firstDate: f.first_date,
-        lastDate: f.last_date,
-        totalCalories: round1(f.total_calories),
-        avgCalories: round1(f.avg_calories),
-        totalProteinGrams: round1(f.total_protein_g),
-        avgProteinGrams: round1(f.avg_protein_g),
-        totalCarbsGrams: round1(f.total_carbs_g),
-        avgCarbsGrams: round1(f.avg_carbs_g),
-        totalFatGrams: round1(f.total_fat_g),
-        avgFatGrams: round1(f.avg_fat_g),
-        totalFiberGrams: round1(f.total_fiber_g),
-        avgFiberGrams: round1(f.avg_fiber_g),
-        totalSodiumMg: round1(f.total_sodium_mg),
-        ...(f.avg_weight_g !== null && f.avg_weight_g !== undefined
-          ? { avgWeightGrams: round1(f.avg_weight_g) }
-          : {}),
-      }));
+      interface VariantAgg {
+        name: string;
+        timesLogged: number;
+        days: Set<string>;
+        totalCalories: number;
+        totalProteinGrams: number;
+        totalCarbsGrams: number;
+        totalFatGrams: number;
+      }
+
+      interface GroupAgg {
+        key: string;
+        nameCounts: Map<string, number>;
+        brandCounts: Map<string, number>;
+        fallbackName: string;
+        timesLogged: number;
+        days: Set<string>;
+        firstDate: string;
+        lastDate: string;
+        totalCalories: number;
+        totalProteinGrams: number;
+        totalCarbsGrams: number;
+        totalFatGrams: number;
+        totalFiberGrams: number;
+        totalSodiumMg: number;
+        weightSum: number;
+        weightCount: number;
+        variants: Map<string, VariantAgg>;
+      }
+
+      const groups = new Map<string, GroupAgg>();
+
+      for (const row of matchingRows) {
+        matchingDays.add(row.date);
+        if (earliestDate === null || row.date < earliestDate) earliestDate = row.date;
+        if (latestDate === null || row.date > latestDate) latestDate = row.date;
+        totalCalories += row.calories;
+        totalProteinGrams += row.protein_g;
+
+        const trimmedBrand = row.brand?.trim() || null;
+        const normBrandCompact = normalizeSearchText(trimmedBrand ?? "").replace(/\s+/g, "");
+        const trimmedName = row.name.trim();
+
+        let groupKey: string;
+        let displayCandidate: string;
+        let variantKey: string;
+        let variantDisplayName: string;
+
+        if (groupBy === "brand") {
+          groupKey = normBrandCompact || "__unbranded__";
+          displayCandidate = trimmedBrand ?? "Unbranded / Homemade";
+          const normItem = buildNormalizedFoodKey(trimmedName, trimmedBrand);
+          variantKey = normItem.key;
+          variantDisplayName = normItem.cleanBaseName;
+        } else if (groupBy === "exact") {
+          groupKey = `${trimmedName.toLowerCase()}\u001f${(trimmedBrand ?? "").toLowerCase()}`;
+          displayCandidate = trimmedName;
+          variantKey = trimmedName.toLowerCase();
+          variantDisplayName = trimmedName;
+        } else {
+          const normItem = buildNormalizedFoodKey(trimmedName, trimmedBrand);
+          groupKey = `${normItem.key}\u001f${normBrandCompact}`;
+          displayCandidate = normItem.cleanBaseName;
+          variantKey = trimmedName.toLowerCase();
+          variantDisplayName = trimmedName;
+        }
+
+        let agg = groups.get(groupKey);
+        if (!agg) {
+          agg = {
+            key: groupKey,
+            nameCounts: new Map(),
+            brandCounts: new Map(),
+            fallbackName: displayCandidate,
+            timesLogged: 0,
+            days: new Set(),
+            firstDate: row.date,
+            lastDate: row.date,
+            totalCalories: 0,
+            totalProteinGrams: 0,
+            totalCarbsGrams: 0,
+            totalFatGrams: 0,
+            totalFiberGrams: 0,
+            totalSodiumMg: 0,
+            weightSum: 0,
+            weightCount: 0,
+            variants: new Map(),
+          };
+          groups.set(groupKey, agg);
+        }
+
+        agg.nameCounts.set(displayCandidate, (agg.nameCounts.get(displayCandidate) ?? 0) + 1);
+        if (trimmedBrand) {
+          agg.brandCounts.set(trimmedBrand, (agg.brandCounts.get(trimmedBrand) ?? 0) + 1);
+        }
+        agg.timesLogged += 1;
+        agg.days.add(row.date);
+        if (row.date < agg.firstDate) agg.firstDate = row.date;
+        if (row.date > agg.lastDate) agg.lastDate = row.date;
+        agg.totalCalories += row.calories;
+        agg.totalProteinGrams += row.protein_g;
+        agg.totalCarbsGrams += row.carbs_g;
+        agg.totalFatGrams += row.fat_g;
+        agg.totalFiberGrams += row.fiber_g ?? 0;
+        agg.totalSodiumMg += row.sodium_mg ?? 0;
+        if (row.weight_g !== null && row.weight_g !== undefined) {
+          agg.weightSum += row.weight_g;
+          agg.weightCount += 1;
+        }
+
+        let variant = agg.variants.get(variantKey);
+        if (!variant) {
+          variant = {
+            name: variantDisplayName,
+            timesLogged: 0,
+            days: new Set(),
+            totalCalories: 0,
+            totalProteinGrams: 0,
+            totalCarbsGrams: 0,
+            totalFatGrams: 0,
+          };
+          agg.variants.set(variantKey, variant);
+        }
+        variant.timesLogged += 1;
+        variant.days.add(row.date);
+        variant.totalCalories += row.calories;
+        variant.totalProteinGrams += row.protein_g;
+        variant.totalCarbsGrams += row.carbs_g;
+        variant.totalFatGrams += row.fat_g;
+      }
+
+      const pickDisplayName = (counts: Map<string, number>, fallback: string): string => {
+        let best = fallback;
+        let bestCount = -1;
+        for (const [label, count] of counts.entries()) {
+          if (
+            count > bestCount ||
+            (count === bestCount && label.length < best.length)
+          ) {
+            best = label;
+            bestCount = count;
+          }
+        }
+        return best;
+      };
+
+      const pickCanonicalBrand = (counts: Map<string, number>): string | null => {
+        let best: string | null = null;
+        let bestCount = 0;
+        for (const [label, count] of counts.entries()) {
+          if (count > bestCount) {
+            best = label;
+            bestCount = count;
+          }
+        }
+        return best;
+      };
+
+      const groupedList = Array.from(groups.values());
+      groupedList.sort((a, b) => {
+        switch (sortBy) {
+          case "days":
+            return b.days.size - a.days.size || b.timesLogged - a.timesLogged || b.totalCalories - a.totalCalories;
+          case "calories":
+            return b.totalCalories - a.totalCalories || b.timesLogged - a.timesLogged;
+          case "protein":
+            return b.totalProteinGrams - a.totalProteinGrams || b.timesLogged - a.timesLogged;
+          case "carbs":
+            return b.totalCarbsGrams - a.totalCarbsGrams || b.timesLogged - a.timesLogged;
+          case "fat":
+            return b.totalFatGrams - a.totalFatGrams || b.timesLogged - a.timesLogged;
+          case "fiber":
+            return b.totalFiberGrams - a.totalFiberGrams || b.timesLogged - a.timesLogged;
+          case "sodium":
+            return b.totalSodiumMg - a.totalSodiumMg || b.timesLogged - a.timesLogged;
+          case "recent":
+            return b.lastDate.localeCompare(a.lastDate) || b.timesLogged - a.timesLogged;
+          case "count":
+          default:
+            return b.timesLogged - a.timesLogged || b.days.size - a.days.size || b.totalCalories - a.totalCalories;
+        }
+      });
+
+      const foods = groupedList.slice(0, limit).map((g) => {
+        const canonicalBrand = pickCanonicalBrand(g.brandCounts);
+        const includeVariants =
+          (groupBy === "normalized" && g.variants.size > 1) ||
+          (groupBy === "brand" && g.variants.size > 0);
+        const variants = includeVariants
+          ? Array.from(g.variants.values())
+              .sort((a, b) => b.timesLogged - a.timesLogged || b.totalCalories - a.totalCalories)
+              .slice(0, 10)
+              .map((v) => ({
+                name: v.name,
+                timesLogged: v.timesLogged,
+                daysLogged: v.days.size,
+                avgCalories: round1(v.totalCalories / v.timesLogged),
+                avgProteinGrams: round1(v.totalProteinGrams / v.timesLogged),
+                avgCarbsGrams: round1(v.totalCarbsGrams / v.timesLogged),
+                avgFatGrams: round1(v.totalFatGrams / v.timesLogged),
+              }))
+          : undefined;
+
+        return {
+          name: pickDisplayName(g.nameCounts, g.fallbackName),
+          ...(canonicalBrand ? { brand: canonicalBrand } : {}),
+          timesLogged: g.timesLogged,
+          daysLogged: g.days.size,
+          firstDate: g.firstDate,
+          lastDate: g.lastDate,
+          totalCalories: round1(g.totalCalories),
+          avgCalories: round1(g.totalCalories / g.timesLogged),
+          totalProteinGrams: round1(g.totalProteinGrams),
+          avgProteinGrams: round1(g.totalProteinGrams / g.timesLogged),
+          totalCarbsGrams: round1(g.totalCarbsGrams),
+          avgCarbsGrams: round1(g.totalCarbsGrams / g.timesLogged),
+          totalFatGrams: round1(g.totalFatGrams),
+          avgFatGrams: round1(g.totalFatGrams / g.timesLogged),
+          totalFiberGrams: round1(g.totalFiberGrams),
+          avgFiberGrams: round1(g.totalFiberGrams / g.timesLogged),
+          totalSodiumMg: round1(g.totalSodiumMg),
+          ...(g.weightCount > 0 ? { avgWeightGrams: round1(g.weightSum / g.weightCount) } : {}),
+          ...(variants ? { variants } : {}),
+        };
+      });
 
       const result: Record<string, unknown> = {
         query: rawQuery || null,
         brand: rawBrand || null,
+        groupBy,
         startDate: rawStartDate,
         endDate: rawEndDate,
         sortBy,
-        totalMatchingEntries: Number(summary?.total_entries ?? 0),
-        totalMatchingDays: Number(summary?.total_days ?? 0),
-        uniqueFoods: Number(summary?.unique_foods ?? 0),
-        earliestDate: summary?.earliest_date ?? null,
-        latestDate: summary?.latest_date ?? null,
-        totalCalories: round1(summary?.total_calories ?? 0),
-        totalProteinGrams: round1(summary?.total_protein_g ?? 0),
+        totalMatchingEntries: matchingRows.length,
+        totalMatchingDays: matchingDays.size,
+        uniqueFoods: groups.size,
+        earliestDate,
+        latestDate,
+        totalCalories: round1(totalCalories),
+        totalProteinGrams: round1(totalProteinGrams),
         foods,
       };
 
-      if (includeRecentEntries && recentRes) {
-        result.recentEntries = (recentRes.results ?? []).map((e) => ({
+      if (includeRecentEntries) {
+        const recentRows = [...matchingRows]
+          .sort((a, b) => b.date.localeCompare(a.date) || b.start_time.localeCompare(a.start_time))
+          .slice(0, limit);
+        result.recentEntries = recentRows.map((e) => ({
           id: e.id,
           date: e.date,
           startTime: e.start_time,
