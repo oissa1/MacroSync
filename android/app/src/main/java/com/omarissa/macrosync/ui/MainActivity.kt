@@ -3443,12 +3443,7 @@ private fun ImportSummaryBanner(result: MacroFactorImportResult) {
                 fontWeight = FontWeight.SemiBold
             )
             if (ok) {
-                val summaryLine = buildString {
-                    append("Targets: ${result.targetsCount} • Expenditure: ${result.expenditureCount} • Weights: ${result.weightsCount}")
-                    if (result.savedMealsImported > 0) {
-                        append(" • Saved Meals: ${result.savedMealsImported}")
-                    }
-                }
+                val summaryLine = result.formatBannerSummary()
                 Text(
                     text = summaryLine,
                     style = MaterialTheme.typography.bodySmall

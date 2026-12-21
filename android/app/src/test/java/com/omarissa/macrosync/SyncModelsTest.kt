@@ -574,4 +574,115 @@ class SyncModelsTest {
         assertEquals(32.0, meals[1].proteinGrams, 0.001)
         assertNull(meals[1].sodiumMg)
     }
+
+    @Test
+    fun importResult_parsesFoodLogCsvAndFormatsFoodLogOnlySummary() {
+        val raw = """
+            {
+              "ok": true,
+              "targetsUpdated": 0,
+              "expenditureRows": 0,
+              "weightRows": 0,
+              "nutritionDaysImported": 0,
+              "foodLogEntriesImported": 2588,
+              "foodLogDaysImported": 309,
+              "savedMealsImported": 0
+            }
+        """.trimIndent()
+
+        val result = FlexibleParsers.parseImportResult(raw, "macrofactor food log.csv")
+        assertTrue(result.ok)
+        assertEquals(2588, result.foodLogEntriesImported)
+        assertEquals(309, result.foodLogDaysImported)
+        assertTrue(result.isFoodLogOnly())
+        assertEquals("Imported food log: 2,588 entries (309 days)", result.formatSnackbarMessage())
+        assertEquals("Food Log: 2,588 entries across 309 days", result.formatBannerSummary())
+        assertEquals(listOf("Food Log" to "2,588 entries (309 days)"), result.summaryRows())
+    }
+
+    @Test
+    fun importResult_parsesNutritionDaysAndOmitsZeroCategories() {
+        val raw = """
+            {
+              "ok": true,
+              "targetsUpdated": 12,
+              "expenditureRows": 344,
+              "weightRows": 290,
+              "nutritionDaysImported": 344,
+              "foodLogEntriesImported": 0,
+              "foodLogDaysImported": 0,
+              "savedMealsImported": 0
+            }
+        """.trimIndent()
+
+        val result = FlexibleParsers.parseImportResult(raw, "MacroFactor-AllTime.xlsx")
+        assertTrue(result.ok)
+        assertEquals(344, result.nutritionCount)
+        assertFalse(result.isFoodLogOnly())
+        assertEquals("Imported 12 targets, 344 TDEE, 290 weights, 344 nutrition days", result.formatSnackbarMessage())
+        assertEquals("Targets: 12 • Expenditure: 344 • Weights: 290 • Daily Macros: 344 days", result.formatBannerSummary())
+        assertEquals(
+            listOf(
+                "Daily Targets" to "12 rows",
+                "Expenditure (TDEE)" to "344 rows",
+                "Weights" to "290 rows",
+                "Daily Macros" to "344 days"
+            ),
+            result.summaryRows()
+        )
+    }
+
+    @Test
+    fun importResult_formatsCombinedQuickExportWithFoodLogAndSavedMeals() {
+        val raw = """
+            {
+              "ok": true,
+              "targetsUpdated": 1,
+              "expenditureRows": 7,
+              "weightRows": 5,
+              "foodLogEntriesImported": 1,
+              "foodLogDaysImported": 1,
+              "savedMealsImported": 1
+            }
+        """.trimIndent()
+
+        val result = FlexibleParsers.parseImportResult(raw, "MacroFactor-Quick.xlsx")
+        assertFalse(result.isFoodLogOnly())
+        assertEquals(
+            "Imported 1 targets, 7 TDEE, 5 weights, 1 food log entry (1 day), 1 saved meal",
+            result.formatSnackbarMessage()
+        )
+        assertEquals(
+            "Targets: 1 • Expenditure: 7 • Weights: 5 • Food Log: 1 (1 day) • Saved Meals: 1",
+            result.formatBannerSummary()
+        )
+        assertEquals(
+            listOf(
+                "Daily Targets" to "1 row",
+                "Expenditure (TDEE)" to "7 rows",
+                "Weights" to "5 rows",
+                "Food Log" to "1 entry (1 day)",
+                "Saved Meals" to "1 meal"
+            ),
+            result.summaryRows()
+        )
+    }
+
+    @Test
+    fun importResult_formatsEmptyImportGracefully() {
+        val raw = """
+            {
+              "ok": true,
+              "targetsUpdated": 0,
+              "expenditureRows": 0,
+              "weightRows": 0
+            }
+        """.trimIndent()
+
+        val result = FlexibleParsers.parseImportResult(raw, "empty.xlsx")
+        assertFalse(result.isFoodLogOnly())
+        assertEquals("No new MacroFactor rows found in export", result.formatSnackbarMessage())
+        assertEquals("No importable rows found", result.formatBannerSummary())
+        assertTrue(result.summaryRows().isEmpty())
+    }
 }

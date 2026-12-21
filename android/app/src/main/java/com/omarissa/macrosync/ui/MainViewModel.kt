@@ -1112,12 +1112,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _uiState.update { it.copy(isImporting = true) }
             val result = exporter.importFromUri(uri)
-            val successMsg = buildString {
-                append("Imported ${result.targetsCount} targets, ${result.expenditureCount} TDEE, ${result.weightsCount} weights")
-                if (result.savedMealsImported > 0) {
-                    append(", ${result.savedMealsImported} saved meals")
-                }
-            }
+            val successMsg = result.formatSnackbarMessage()
             _uiState.update {
                 it.copy(
                     isImporting = false,

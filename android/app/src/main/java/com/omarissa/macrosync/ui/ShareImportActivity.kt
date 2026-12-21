@@ -195,7 +195,11 @@ private fun ShareImportScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = if (isSuccess) "Import Complete" else "Import Failed",
+                            text = if (isSuccess) {
+                                if (outcome?.isFoodLogOnly() == true) "Food Log Imported" else "Import Complete"
+                            } else {
+                                "Import Failed"
+                            },
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -207,14 +211,16 @@ private fun ShareImportScreen(
                         }
                         if (outcome != null && outcome.ok && outcome.error.isNullOrBlank()) {
                             Spacer(modifier = Modifier.height(4.dp))
-                            ImportCountRow("Daily Targets", outcome.targetsCount)
-                            ImportCountRow("Expenditure (TDEE)", outcome.expenditureCount)
-                            ImportCountRow("Weights", outcome.weightsCount)
-                            if (outcome.nutritionCount > 0) {
-                                ImportCountRow("Nutrition Rows", outcome.nutritionCount)
-                            }
-                            if (outcome.savedMealsImported > 0) {
-                                ImportCountRow("Saved Meals", outcome.savedMealsImported)
+                            val rows = outcome.summaryRows()
+                            if (rows.isNotEmpty()) {
+                                rows.forEach { (label, value) ->
+                                    ImportCountRow(label, value)
+                                }
+                            } else {
+                                Text(
+                                    text = "No new MacroFactor rows found in this file.",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
                             }
                             if (!outcome.message.isNullOrBlank()) {
                                 Text(
@@ -254,14 +260,14 @@ private fun ShareImportScreen(
 }
 
 @Composable
-private fun ImportCountRow(label: String, count: Int) {
+private fun ImportCountRow(label: String, value: String) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Text(text = label, style = MaterialTheme.typography.bodyMedium)
         Text(
-            text = "$count rows",
+            text = value,
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.SemiBold
         )

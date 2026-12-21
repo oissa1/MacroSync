@@ -1,5 +1,6 @@
 package com.omarissa.macrosync.data
 
+import java.util.Locale
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -265,10 +266,118 @@ data class MacroFactorImportResult(
     val expenditureCount: Int = 0,
     val weightsCount: Int = 0,
     val nutritionCount: Int = 0,
+    val foodLogEntriesImported: Int = 0,
+    val foodLogDaysImported: Int = 0,
     val savedMealsImported: Int = 0,
     val message: String? = null,
     val error: String? = null
-)
+) {
+    fun isFoodLogOnly(): Boolean =
+        foodLogEntriesImported > 0 &&
+            targetsCount == 0 &&
+            expenditureCount == 0 &&
+            weightsCount == 0 &&
+            nutritionCount == 0 &&
+            savedMealsImported == 0
+
+    fun formatSnackbarMessage(): String {
+        if (isFoodLogOnly()) {
+            val entriesText = "${formatCount(foodLogEntriesImported)} ${pluralize(foodLogEntriesImported, "entry", "entries")}"
+            return if (foodLogDaysImported > 0) {
+                "Imported food log: $entriesText (${formatCount(foodLogDaysImported)} ${pluralize(foodLogDaysImported, "day", "days")})"
+            } else {
+                "Imported food log: $entriesText"
+            }
+        }
+        val parts = buildList {
+            if (targetsCount > 0) add("${formatCount(targetsCount)} targets")
+            if (expenditureCount > 0) add("${formatCount(expenditureCount)} TDEE")
+            if (weightsCount > 0) add("${formatCount(weightsCount)} weights")
+            if (nutritionCount > 0) add("${formatCount(nutritionCount)} nutrition ${pluralize(nutritionCount, "day", "days")}")
+            if (foodLogEntriesImported > 0) {
+                val base = "${formatCount(foodLogEntriesImported)} food log ${pluralize(foodLogEntriesImported, "entry", "entries")}"
+                add(
+                    if (foodLogDaysImported > 0) {
+                        "$base (${formatCount(foodLogDaysImported)} ${pluralize(foodLogDaysImported, "day", "days")})"
+                    } else {
+                        base
+                    }
+                )
+            }
+            if (savedMealsImported > 0) add("${formatCount(savedMealsImported)} saved ${pluralize(savedMealsImported, "meal", "meals")}")
+        }
+        return if (parts.isNotEmpty()) {
+            "Imported ${parts.joinToString(", ")}"
+        } else {
+            "No new MacroFactor rows found in export"
+        }
+    }
+
+    fun formatBannerSummary(): String {
+        if (isFoodLogOnly()) {
+            val entriesText = "${formatCount(foodLogEntriesImported)} ${pluralize(foodLogEntriesImported, "entry", "entries")}"
+            return if (foodLogDaysImported > 0) {
+                "Food Log: $entriesText across ${formatCount(foodLogDaysImported)} ${pluralize(foodLogDaysImported, "day", "days")}"
+            } else {
+                "Food Log: $entriesText"
+            }
+        }
+        val parts = buildList {
+            if (targetsCount > 0) add("Targets: ${formatCount(targetsCount)}")
+            if (expenditureCount > 0) add("Expenditure: ${formatCount(expenditureCount)}")
+            if (weightsCount > 0) add("Weights: ${formatCount(weightsCount)}")
+            if (nutritionCount > 0) add("Daily Macros: ${formatCount(nutritionCount)} ${pluralize(nutritionCount, "day", "days")}")
+            if (foodLogEntriesImported > 0) {
+                val base = "Food Log: ${formatCount(foodLogEntriesImported)}"
+                add(
+                    if (foodLogDaysImported > 0) {
+                        "$base (${formatCount(foodLogDaysImported)} ${pluralize(foodLogDaysImported, "day", "days")})"
+                    } else {
+                        base
+                    }
+                )
+            }
+            if (savedMealsImported > 0) add("Saved Meals: ${formatCount(savedMealsImported)}")
+        }
+        return if (parts.isNotEmpty()) {
+            parts.joinToString(" • ")
+        } else {
+            "No importable rows found"
+        }
+    }
+
+    fun summaryRows(): List<Pair<String, String>> = buildList {
+        if (targetsCount > 0) {
+            add("Daily Targets" to "${formatCount(targetsCount)} ${pluralize(targetsCount, "row", "rows")}")
+        }
+        if (expenditureCount > 0) {
+            add("Expenditure (TDEE)" to "${formatCount(expenditureCount)} ${pluralize(expenditureCount, "row", "rows")}")
+        }
+        if (weightsCount > 0) {
+            add("Weights" to "${formatCount(weightsCount)} ${pluralize(weightsCount, "row", "rows")}")
+        }
+        if (nutritionCount > 0) {
+            add("Daily Macros" to "${formatCount(nutritionCount)} ${pluralize(nutritionCount, "day", "days")}")
+        }
+        if (foodLogEntriesImported > 0) {
+            val base = "${formatCount(foodLogEntriesImported)} ${pluralize(foodLogEntriesImported, "entry", "entries")}"
+            val value = if (foodLogDaysImported > 0) {
+                "$base (${formatCount(foodLogDaysImported)} ${pluralize(foodLogDaysImported, "day", "days")})"
+            } else {
+                base
+            }
+            add("Food Log" to value)
+        }
+        if (savedMealsImported > 0) {
+            add("Saved Meals" to "${formatCount(savedMealsImported)} ${pluralize(savedMealsImported, "meal", "meals")}")
+        }
+    }
+
+    private fun formatCount(count: Int): String = String.format(Locale.US, "%,d", count)
+
+    private fun pluralize(count: Int, singular: String, plural: String): String =
+        if (count == 1) singular else plural
+}
 
 data class TodayFoodEntry(
     val hcRecordId: String,
@@ -527,7 +636,9 @@ object FlexibleParsers {
             targetsCount = importedObj.firstInt("targetsUpdated", "targets", "dailyTargets", "importedTargets", "targetsImported", "targetRows") ?: 0,
             expenditureCount = importedObj.firstInt("expenditure", "importedExpenditure", "expenditureImported", "expenditureRows") ?: 0,
             weightsCount = importedObj.firstInt("weights", "weight", "importedWeights", "weightsImported", "weightRows") ?: 0,
-            nutritionCount = importedObj.firstInt("nutrition", "importedNutrition", "nutritionImported", "nutritionRows") ?: 0,
+            nutritionCount = importedObj.firstInt("nutritionDaysImported", "nutrition_days_imported", "nutrition", "importedNutrition", "nutritionImported", "nutritionRows") ?: 0,
+            foodLogEntriesImported = importedObj.firstInt("foodLogEntriesImported", "food_log_entries_imported", "foodLogEntries", "foodLogRows") ?: 0,
+            foodLogDaysImported = importedObj.firstInt("foodLogDaysImported", "food_log_days_imported", "foodLogDays") ?: 0,
             savedMealsImported = importedObj.firstInt("savedMealsImported", "saved_meals_imported", "savedMeals", "saved_meals") ?: 0,
             message = root.firstString("message"),
             error = root.firstString("error")
