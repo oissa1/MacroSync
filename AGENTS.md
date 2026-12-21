@@ -19,6 +19,7 @@
 - **CSV reads:** Pass `raw: true, cellDates: false` to SheetJS `XLSX.read` and strip UTF-8 BOMs so dates like `"2026-01-28"` never shift back a day in negative UTC timezones.
 - **Standalone CSV detection:** MacroFactor exports the Food Log separately as a CSV whose sheet name is `"Sheet1"`; match by column signature (`Date` + `Food Name` + `Calories`) as well as sheet name.
 - **Portion weight math:** `Serving Weight (g)` in MacroFactor Food Log exports is per 1 unit while macros are totals — multiply `Serving Qty * Serving Weight (g)`.
+- **Placeholder `100g` serving weight:** MacroFactor exports `Serving Weight (g) = 100` as a placeholder for custom foods with `Serving Size == "serving"`; store `weight_g = null` and keep `serving_label` (e.g., `"1 serving"`).
 - **Header collisions:** Saturated-fat header matching must exclude `"unsaturated"` and `"target"` because `"monounsaturated fat"` contains `"saturated fat"`.
 - **Brands live in `History`:** MacroFactor strips `"By <Brand>"` from Food Log CSV and Health Connect writes. Extract unambiguous `<Food Name> By <Brand>` mappings from the `History` sheet in `.xlsx` exports.
 

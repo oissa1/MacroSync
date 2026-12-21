@@ -5810,6 +5810,72 @@ describe("First-class brand & serving_label + /api/food-log endpoints", () => {
       brand: "Fage",
     });
   });
+
+  it("omits MacroFactor placeholder 100g weight when Serving Size is 'serving'", () => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([
+        {
+          Date: "2026-11-25",
+          Time: "11:59 AM",
+          "Food Name": "Turkey Sandwich",
+          "Serving Size": "serving",
+          "Serving Qty": 1,
+          "Serving Weight (g)": 100,
+          "Calories (kcal)": 349,
+          "Protein (g)": 21,
+          "Carbs (g)": 37,
+          "Fat (g)": 13,
+        },
+        {
+          Date: "2026-11-25",
+          Time: "01:00 PM",
+          "Food Name": "Custom Wrap",
+          "Serving Size": "serving",
+          "Serving Qty": 1.5,
+          "Serving Weight (g)": 100,
+          "Calories (kcal)": 450,
+          "Protein (g)": 30,
+          "Carbs (g)": 40,
+          "Fat (g)": 18,
+        },
+        {
+          Date: "2026-11-25",
+          Time: "03:00 PM",
+          "Food Name": "Original Crackers",
+          "Serving Size": "serving",
+          "Serving Qty": 0.5,
+          "Serving Weight (g)": 30,
+          "Calories (kcal)": 70,
+          "Protein (g)": 2,
+          "Carbs (g)": 10,
+          "Fat (g)": 3,
+        },
+      ]),
+      "Food Log",
+    );
+
+    const bytes = new Uint8Array(XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer);
+    const parsed = parseMacroFactorWorkbook(bytes, "placeholder.xlsx");
+
+    expect(parsed.foodLogEntries).toHaveLength(3);
+    expect(parsed.foodLogEntries[0]).toMatchObject({
+      name: "Turkey Sandwich",
+      servingLabel: "1 serving",
+      weightGrams: null,
+    });
+    expect(parsed.foodLogEntries[1]).toMatchObject({
+      name: "Custom Wrap",
+      servingLabel: "1.5 serving",
+      weightGrams: null,
+    });
+    expect(parsed.foodLogEntries[2]).toMatchObject({
+      name: "Original Crackers",
+      servingLabel: "0.5 serving",
+      weightGrams: 15,
+    });
+  });
 });
 
 describe("Fuzzy search & normalized/brand grouping in search_food_history", () => {

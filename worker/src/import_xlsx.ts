@@ -530,8 +530,19 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
           const fiber = flFiberCol ? parseNumber(row[flFiberCol]) : null;
           const rawWeight = flWeightCol ? parseNumber(row[flWeightCol]) : null;
           const rawQty = flQtyCol ? parseNumber(row[flQtyCol]) : null;
+          const rawServingSizeNorm =
+            flServingSizeCol &&
+            row[flServingSizeCol] !== null &&
+            row[flServingSizeCol] !== undefined
+              ? String(row[flServingSizeCol]).trim().toLowerCase()
+              : "";
+          // MacroFactor exports a fake 100g weight for custom foods with Serving Size == "serving".
+          const isMacroFactorPlaceholderWeight =
+            rawServingSizeNorm === "serving" &&
+            rawWeight !== null &&
+            Math.abs(rawWeight - 100) < 0.001;
           const weightGrams =
-            rawWeight !== null && rawWeight > 0
+            !isMacroFactorPlaceholderWeight && rawWeight !== null && rawWeight > 0
               ? round1(rawQty !== null && rawQty > 0 ? rawWeight * rawQty : rawWeight)
               : null;
           const sodium = flSodiumCol ? parseNumber(row[flSodiumCol]) : null;
