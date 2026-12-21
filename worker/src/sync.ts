@@ -708,6 +708,11 @@ export async function handleApiStatus(request: Request, env: Env): Promise<Respo
         }>(),
       env.DB.prepare(
         `SELECT
+          CASE
+            WHEN id LIKE 'mf-xlsx-daily-%' THEN 2
+            WHEN id LIKE 'mf-xlsx-%' OR COALESCE(source_app, '') = 'macrofactor-xlsx' THEN 1
+            ELSE 0
+          END AS source_tier,
           COALESCE(SUM(calories), 0) AS calories,
           COALESCE(SUM(protein_g), 0) AS protein_g,
           COALESCE(SUM(carbs_g), 0) AS carbs_g,
@@ -715,17 +720,9 @@ export async function handleApiStatus(request: Request, env: Env): Promise<Respo
           COALESCE(SUM(fiber_g), 0) AS fiber_g
          FROM nutrition_entries
          WHERE user_id = ? AND date = ? AND deleted = 0
-           AND (
-             (id NOT LIKE 'mf-xlsx-%' AND COALESCE(source_app, '') != 'macrofactor-xlsx')
-             OR NOT EXISTS (
-               SELECT 1 FROM nutrition_entries n2
-               WHERE n2.user_id = nutrition_entries.user_id
-                 AND n2.date = nutrition_entries.date
-                 AND n2.deleted = 0
-                 AND n2.id NOT LIKE 'mf-xlsx-%'
-                 AND COALESCE(n2.source_app, '') != 'macrofactor-xlsx'
-             )
-           )`,
+         GROUP BY source_tier
+         ORDER BY source_tier ASC
+         LIMIT 1`,
       )
         .bind(userId, todayDate)
         .first<{

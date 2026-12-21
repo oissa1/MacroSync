@@ -98,6 +98,31 @@ export function isXlsxNutritionRow(row: { id: string; source_app: string | null 
   return row.id.startsWith("mf-xlsx-") || row.source_app === "macrofactor-xlsx";
 }
 
+export function getNutritionSourceTier(row: {
+  id: string;
+  source_app: string | null;
+}): 0 | 1 | 2 {
+  if (row.id.startsWith("mf-xlsx-daily-")) {
+    return 2;
+  }
+  if (row.id.startsWith("mf-xlsx-") || row.source_app === "macrofactor-xlsx") {
+    return 1;
+  }
+  return 0;
+}
+
+export function filterPreferredNutritionRowsForDate<
+  T extends { id: string; source_app: string | null },
+>(rows: T[]): T[] {
+  if (rows.length === 0) return [];
+  let minTier: 0 | 1 | 2 = 2;
+  for (const row of rows) {
+    const tier = getNutritionSourceTier(row);
+    if (tier < minTier) minTier = tier;
+  }
+  return rows.filter((row) => getNutritionSourceTier(row) === minTier);
+}
+
 export function getWeightSourcePriority(row: { id: string; source_app: string | null }): number {
   if (row.id.startsWith("mf-xlsx-") || row.source_app === "macrofactor-xlsx") {
     return 1;

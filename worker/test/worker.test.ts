@@ -4233,6 +4233,18 @@ describe("Full-History Daily Macros, Expenditure Range & Weight Deduplication", 
     expect(parsed.dailyNutritionByDate.has("2026-01-13")).toBe(false);
     expect(parsed.dailyNutritionByDate.has("2026-01-14")).toBe(false);
     expect(parsed.dailyNutritionByDate.has("2026-01-20")).toBe(false);
+
+    // Food Log row is parsed into foodLogEntries without polluting dailyNutritionByDate
+    expect(parsed.foodLogEntries).toHaveLength(1);
+    expect(parsed.foodLogEntries[0]).toMatchObject({
+      id: "mf-xlsx-food-2026-01-10-0001",
+      date: "2026-01-10",
+      name: "Chicken Breast",
+      calories: 300,
+      proteinGrams: 60,
+      carbsGrams: 0,
+      fatGrams: 6,
+    });
   });
 
   it("imports xlsx daily totals without double-counting HC, protects them from reconciliation, and blocks edit/delete", async () => {
@@ -4420,11 +4432,11 @@ describe("Full-History Daily Macros, Expenditure Range & Weight Deduplication", 
     // delete_food & edit_food reject mf-xlsx-daily-% rows
     const delRes = await callMcp("delete_food", { id: "mf-xlsx-daily-2026-02-02" });
     expect(delRes.result.isError).toBe(true);
-    expect(delRes.result.content?.[0]?.text).toContain("Imported MacroFactor spreadsheet summaries");
+    expect(delRes.result.content?.[0]?.text).toContain("Imported MacroFactor spreadsheet entries");
 
     const editRes = await callMcp("edit_food", { id: "mf-xlsx-daily-2026-02-02", calories: 1900 });
     expect(editRes.result.isError).toBe(true);
-    expect(editRes.result.content?.[0]?.text).toContain("Imported MacroFactor spreadsheet summaries");
+    expect(editRes.result.content?.[0]?.text).toContain("Imported MacroFactor spreadsheet entries");
   });
 
   it("lifts the 365-day cap on get_targets_and_expenditure and supports startDate/endDate", async () => {
@@ -4603,5 +4615,464 @@ describe("Full-History Daily Macros, Expenditure Range & Weight Deduplication", 
     };
     expect(statusJson.latestWeightKg).toBe(72.6);
     expect(statusJson.latestTrendWeightKg).toBe(73.1);
+  });
+});
+
+describe("Item-Level Food Log Import & search_food_history Tool", () => {
+  it("parses Food Log time formats, 0-kcal items, serving weights, micros, and deterministic IDs", () => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([
+        {
+          Date: "2026-03-01",
+          Time: 0.3125, // 07:30:00
+          "Food Name": "Black Coffee",
+          "Serving Weight (g)": 240,
+          "Calories (kcal)": 0,
+          "Protein (g)": 0,
+          "Carbs (g)": 0,
+          "Fat (g)": 0,
+          "Sodium (mg)": 5,
+        },
+        {
+          Date: "2026-03-01",
+          Time: "12:15 PM",
+          "Food Name": "Turkey Sandwich",
+          "Serving Weight (g)": 185.44,
+          "Calories (kcal)": 520.26,
+          "Protein (g)": 42.1,
+          "Carbs (g)": 48,
+          "Fat (g)": 16,
+          "Fiber (g)": 6.5,
+          "Sodium (mg)": 980,
+          "Saturated Fat (g)": 4.2,
+          "Sugars (g)": 5.1,
+        },
+        {
+          Date: "2026-03-01",
+          Time: "19:45:30",
+          "Food Name": "Greek Yogurt",
+          "Calories (kcal)": 150,
+          "Protein (g)": 20,
+          "Carbs (g)": 8,
+          "Fat (g)": 4,
+        },
+        {
+          Date: "2026-03-02",
+          Time: null,
+          "Food Name": "Electrolyte Packet",
+          "Calories (kcal)": 0,
+          "Protein (g)": 0,
+          "Carbs (g)": 0,
+          "Fat (g)": 0,
+          "Sodium (mg)": 1000,
+        },
+        {
+          Date: "2026-03-02",
+          Time: "09:00",
+          "Food Name": "Invalid Negative Row",
+          "Calories (kcal)": -10,
+          "Protein (g)": 5,
+          "Carbs (g)": 5,
+          "Fat (g)": 1,
+        },
+        {
+          Date: "2026-03-02",
+          Time: "09:00",
+          "Food Name": "   ",
+          "Calories (kcal)": 100,
+          "Protein (g)": 5,
+          "Carbs (g)": 5,
+          "Fat (g)": 1,
+        },
+      ]),
+      "Food Log",
+    );
+
+    const xlsxBytes = new Uint8Array(
+      XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer,
+    );
+    const parsed = parseMacroFactorWorkbook(xlsxBytes, "all-time.xlsx");
+
+    expect(parsed.dailyNutritionByDate.size).toBe(0);
+    expect(parsed.foodLogEntries).toHaveLength(4);
+    expect(parsed.foodLogEntries[0]).toEqual({
+      id: "mf-xlsx-food-2026-03-01-0001",
+      date: "2026-03-01",
+      startTime: "2026-03-01T07:30:00Z",
+      name: "Black Coffee",
+      calories: 0,
+      proteinGrams: 0,
+      carbsGrams: 0,
+      fatGrams: 0,
+      fiberGrams: 0,
+      weightGrams: 240,
+      sodiumMg: 5,
+      saturatedFatGrams: null,
+      sugarGrams: null,
+    });
+    expect(parsed.foodLogEntries[1]).toEqual({
+      id: "mf-xlsx-food-2026-03-01-0002",
+      date: "2026-03-01",
+      startTime: "2026-03-01T12:15:00Z",
+      name: "Turkey Sandwich",
+      calories: 520.3,
+      proteinGrams: 42.1,
+      carbsGrams: 48,
+      fatGrams: 16,
+      fiberGrams: 6.5,
+      weightGrams: 185.4,
+      sodiumMg: 980,
+      saturatedFatGrams: 4.2,
+      sugarGrams: 5.1,
+    });
+    expect(parsed.foodLogEntries[2]).toMatchObject({
+      id: "mf-xlsx-food-2026-03-01-0003",
+      startTime: "2026-03-01T19:45:30Z",
+      name: "Greek Yogurt",
+      weightGrams: null,
+    });
+    expect(parsed.foodLogEntries[3]).toMatchObject({
+      id: "mf-xlsx-food-2026-03-02-0001",
+      startTime: "2026-03-02T00:00:00Z",
+      name: "Electrolyte Packet",
+      calories: 0,
+      sodiumMg: 1000,
+    });
+  });
+
+  it("enforces 3-tier precedence, multi-row batching, partial re-import replacement, and blocks edit/delete on mf-xlsx-food rows", async () => {
+    const env = createTestEnv();
+    const { accessToken } = await performOAuthFlow(env, "macros:read macros:write");
+    const { deviceToken } = await signInMobileUser(env);
+
+    const callMcp = async (name: string, args: Record<string, unknown>) => {
+      const res = await invoke(env, "/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        result: {
+          isError?: boolean;
+          structuredContent?: Record<string, unknown>;
+          content?: Array<{ type: string; text: string }>;
+        };
+      };
+    };
+
+    // 13 Food Log rows (> 5 per multi-row INSERT -> exercises 3 multi-row statements) across 2026-04-06..2026-04-08
+    const foodLogRows = [];
+    for (let i = 1; i <= 5; i++) {
+      foodLogRows.push({
+        Date: "2026-04-06",
+        Time: `0${i + 6}:00`,
+        "Food Name": `Mon Item ${i}`,
+        "Calories (kcal)": 300,
+        "Protein (g)": 25,
+        "Carbs (g)": 30,
+        "Fat (g)": 8,
+      });
+    }
+    for (let i = 1; i <= 4; i++) {
+      foodLogRows.push({
+        Date: "2026-04-07",
+        Time: `1${i}:00`,
+        "Food Name": `Tue Item ${i}`,
+        "Calories (kcal)": 400,
+        "Protein (g)": 30,
+        "Carbs (g)": 40,
+        "Fat (g)": 10,
+      });
+    }
+    for (let i = 1; i <= 4; i++) {
+      foodLogRows.push({
+        Date: "2026-04-08",
+        Time: `1${i}:00`,
+        "Food Name": `Wed Item ${i}`,
+        "Calories (kcal)": 500,
+        "Protein (g)": 35,
+        "Carbs (g)": 45,
+        "Fat (g)": 12,
+      });
+    }
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(foodLogRows), "Food Log");
+    // Calories & Macros covers 2026-04-06 (suppressed by Food Log) AND 2026-04-09 (fallback daily total)
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([
+        { Date: "2026-04-06", "Calories (kcal)": 9999, "Protein (g)": 999, "Carbs (g)": 999, "Fat (g)": 999 },
+        { Date: "2026-04-09", "Calories (kcal)": 2250, "Protein (g)": 170, "Carbs (g)": 220, "Fat (g)": 70 },
+      ]),
+      "Calories & Macros",
+    );
+
+    const importRes = await invoke(env, "/api/import/macrofactor-xlsx", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "X-Filename": "full.xlsx",
+      },
+      body: new Uint8Array(XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer),
+    });
+    expect(importRes.status).toBe(200);
+    const importJson = (await importRes.json()) as {
+      ok: boolean;
+      foodLogEntriesImported: number;
+      foodLogDaysImported: number;
+      nutritionDaysImported: number;
+    };
+    expect(importJson).toMatchObject({
+      ok: true,
+      foodLogEntriesImported: 13,
+      foodLogDaysImported: 3,
+      nutritionDaysImported: 2,
+    });
+
+    // Also sync a Health Connect entry on 2026-04-08 (Tier 0 must beat Tier 1 Food Log)
+    await invoke(env, "/api/sync/health-connect", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        nutrition: [
+          {
+            hcRecordId: "hc-apr08-live",
+            date: "2026-04-08",
+            startTime: "2026-04-08T19:00:00Z",
+            name: "Live HC Dinner",
+            calories: 777,
+            proteinGrams: 55,
+            carbsGrams: 60,
+            fatGrams: 28,
+            sourceApp: "com.sbs.strength",
+          },
+        ],
+      }),
+    });
+
+    // Verify 3-tier precedence in get_nutrition_history:
+    // 2026-04-06 = Tier 1 Food Log (1500 kcal, 5 items)
+    // 2026-04-07 = Tier 1 Food Log (1600 kcal, 4 items)
+    // 2026-04-08 = Tier 0 HC (777 kcal, 1 item)
+    // 2026-04-09 = Tier 2 Daily Total (2250 kcal, 1 item)
+    const histRes = await callMcp("get_nutrition_history", {
+      startDate: "2026-04-06",
+      endDate: "2026-04-09",
+    });
+    const days = histRes.result.structuredContent?.days as Array<{
+      date: string;
+      entryCount: number;
+      consumed: { calories: number };
+    }>;
+    expect(days.map((d) => ({ date: d.date, count: d.entryCount, cal: d.consumed.calories }))).toEqual([
+      { date: "2026-04-06", count: 5, cal: 1500 },
+      { date: "2026-04-07", count: 4, cal: 1600 },
+      { date: "2026-04-08", count: 1, cal: 777 },
+      { date: "2026-04-09", count: 1, cal: 2250 },
+    ]);
+
+    // Verify get_weekly_adherence matches 3-tier totals: 1500 + 1600 + 777 + 2250 = 6127
+    const weeklyRes = await callMcp("get_weekly_adherence", { weekStartDate: "2026-04-06" });
+    expect(weeklyRes.result.structuredContent?.daysWithIntake).toBe(4);
+    expect(weeklyRes.result.structuredContent?.totalCaloriesConsumed).toBe(6127);
+
+    // Verify get_food_log & get_today_summary show HC on 2026-04-08 and Food Log on 2026-04-06
+    const apr08Log = await callMcp("get_food_log", { date: "2026-04-08" });
+    expect((apr08Log.result.structuredContent?.syncedEntries as Array<{ id: string }>).map((e) => e.id)).toEqual([
+      "hc-apr08-live",
+    ]);
+    const apr06Summary = await callMcp("get_today_summary", { date: "2026-04-06" });
+    expect((apr06Summary.result.structuredContent?.consumed as { calories: number }).calories).toBe(1500);
+    expect(apr06Summary.result.structuredContent?.meals).toHaveLength(5);
+
+    // Verify partial re-import replaces ONLY dates in the new Food Log (2026-04-07 -> 1 item) and preserves 2026-04-06
+    const wbPartial = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wbPartial,
+      XLSX.utils.json_to_sheet([
+        {
+          Date: "2026-04-07",
+          Time: "12:00",
+          "Food Name": "Updated Tue Only Item",
+          "Calories (kcal)": 600,
+          "Protein (g)": 40,
+          "Carbs (g)": 50,
+          "Fat (g)": 20,
+        },
+      ]),
+      "Food Log",
+    );
+    const partialRes = await invoke(env, "/api/import/macrofactor-xlsx", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "X-Filename": "partial.xlsx",
+      },
+      body: new Uint8Array(XLSX.write(wbPartial, { type: "array", bookType: "xlsx" }) as ArrayBuffer),
+    });
+    expect(partialRes.status).toBe(200);
+
+    const apr06After = await callMcp("get_food_log", { date: "2026-04-06" });
+    expect(apr06After.result.structuredContent?.syncedEntries).toHaveLength(5);
+    const apr07After = await callMcp("get_food_log", { date: "2026-04-07" });
+    expect(apr07After.result.structuredContent?.syncedEntries).toHaveLength(1);
+    expect(
+      (apr07After.result.structuredContent?.syncedEntries as Array<{ name: string }>)[0]?.name,
+    ).toBe("Updated Tue Only Item");
+
+    // Verify delete_food & edit_food reject mf-xlsx-food-% entries
+    const delRes = await callMcp("delete_food", { id: "mf-xlsx-food-2026-04-06-0001" });
+    expect(delRes.result.isError).toBe(true);
+    expect(delRes.result.content?.[0]?.text).toContain("Imported MacroFactor spreadsheet entries");
+    const editRes = await callMcp("edit_food", { id: "mf-xlsx-food-2026-04-06-0001", calories: 100 });
+    expect(editRes.result.isError).toBe(true);
+    expect(editRes.result.content?.[0]?.text).toContain("Imported MacroFactor spreadsheet entries");
+  });
+
+  it("supports search_food_history rankings, wildcard-safe search, date filters, and HC/daily-total deduplication", async () => {
+    const env = createTestEnv();
+    const { accessToken } = await performOAuthFlow(env, "macros:read macros:write");
+    const { user } = await signInMobileUser(env);
+    const nowIso = new Date().toISOString();
+
+    await env.DB.batch([
+      // Historical Food Log items (Tier 1)
+      env.DB.prepare(
+        `INSERT INTO nutrition_entries (user_id, id, date, start_time, name, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, source_app, deleted, updated_at)
+         VALUES (?, 'mf-xlsx-food-2026-01-05-0001', '2026-01-05', '2026-01-05T08:00:00Z', 'Protein Oats', 400, 35, 50, 7, 8, 90, 200, 'macrofactor-xlsx', 0, ?)`,
+      ).bind(user.id, nowIso),
+      env.DB.prepare(
+        `INSERT INTO nutrition_entries (user_id, id, date, start_time, name, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, source_app, deleted, updated_at)
+         VALUES (?, 'mf-xlsx-food-2026-01-06-0001', '2026-01-06', '2026-01-06T08:00:00Z', 'Protein Oats', 420, 38, 52, 7, 9, 95, 220, 'macrofactor-xlsx', 0, ?)`,
+      ).bind(user.id, nowIso),
+      env.DB.prepare(
+        `INSERT INTO nutrition_entries (user_id, id, date, start_time, name, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, source_app, deleted, updated_at)
+         VALUES (?, 'mf-xlsx-food-2026-01-06-0002', '2026-01-06', '2026-01-06T12:00:00Z', '2% Milk_Bar', 200, 10, 18, 9, 0, 240, 1500, 'macrofactor-xlsx', 0, ?)`,
+      ).bind(user.id, nowIso),
+      // Daily summary row (Tier 2) — MUST be excluded from search_food_history
+      env.DB.prepare(
+        `INSERT INTO nutrition_entries (user_id, id, date, start_time, name, calories, protein_g, carbs_g, fat_g, fiber_g, source_app, deleted, updated_at)
+         VALUES (?, 'mf-xlsx-daily-2026-01-07', '2026-01-07', '2026-01-07T00:00:00Z', 'MacroFactor Daily Total', 2500, 180, 250, 75, 35, 'macrofactor-xlsx', 0, ?)`,
+      ).bind(user.id, nowIso),
+      // Overlapping date 2026-12-01: Food Log row MUST be suppressed by Health Connect row
+      env.DB.prepare(
+        `INSERT INTO nutrition_entries (user_id, id, date, start_time, name, calories, protein_g, carbs_g, fat_g, fiber_g, source_app, deleted, updated_at)
+         VALUES (?, 'mf-xlsx-food-2026-12-01-0001', '2026-12-01', '2026-12-01T08:00:00Z', 'Protein Oats', 400, 35, 50, 7, 8, 'macrofactor-xlsx', 0, ?)`,
+      ).bind(user.id, nowIso),
+      env.DB.prepare(
+        `INSERT INTO nutrition_entries (user_id, id, date, start_time, name, calories, protein_g, carbs_g, fat_g, fiber_g, source_app, deleted, updated_at)
+         VALUES (?, 'hc-dec01-1', '2026-12-01', '2026-12-01T08:05:00Z', 'Protein Oats', 410, 36, 51, 7, 8, 'com.sbs.strength', 0, ?)`,
+      ).bind(user.id, nowIso),
+      env.DB.prepare(
+        `INSERT INTO nutrition_entries (user_id, id, date, start_time, name, calories, protein_g, carbs_g, fat_g, fiber_g, source_app, deleted, updated_at)
+         VALUES (?, 'hc-dec01-2', '2026-12-01', '2026-12-01T19:00:00Z', 'Ribeye Steak', 900, 80, 0, 62, 0, 'com.sbs.strength', 0, ?)`,
+      ).bind(user.id, nowIso),
+    ]);
+
+    const callMcp = async (args: Record<string, unknown>) => {
+      const res = await invoke(env, "/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "search_food_history", arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        result: { isError?: boolean; structuredContent?: Record<string, unknown> };
+      };
+    };
+
+    // All-time ranked by count: Protein Oats = 3 (NOT 4!), daily total excluded
+    const topCount = await callMcp({ sortBy: "count", limit: 10 });
+    expect(topCount.result.isError).not.toBe(true);
+    expect(topCount.result.structuredContent).toMatchObject({
+      totalMatchingEntries: 5,
+      totalMatchingDays: 3,
+      uniqueFoods: 3,
+      earliestDate: "2026-01-05",
+      latestDate: "2026-12-01",
+    });
+    const foods = topCount.result.structuredContent?.foods as Array<{
+      name: string;
+      timesLogged: number;
+      daysLogged: number;
+      totalProteinGrams: number;
+      totalSodiumMg: number;
+    }>;
+    expect(foods[0]).toMatchObject({
+      name: "Protein Oats",
+      timesLogged: 3,
+      daysLogged: 3,
+      totalProteinGrams: 109,
+    });
+
+    // Ranked by sodium -> 2% Milk_Bar first
+    const topSodium = await callMcp({ sortBy: "sodium", limit: 1 });
+    expect((topSodium.result.structuredContent?.foods as Array<{ name: string }>)[0]?.name).toBe(
+      "2% Milk_Bar",
+    );
+
+    // Ranked by recent -> Ribeye Steak / Protein Oats (2026-12-01) first
+    const topRecent = await callMcp({ sortBy: "recent", limit: 2 });
+    const recentNames = (topRecent.result.structuredContent?.foods as Array<{ name: string }>).map(
+      (f) => f.name,
+    );
+    expect(recentNames).toContain("Ribeye Steak");
+    expect(recentNames).toContain("Protein Oats");
+
+    // Wildcard-safe substring search: "%_" must NOT act as SQL wildcards
+    const nonMatchingWildcard = await callMcp({ query: "%_" });
+    expect(nonMatchingWildcard.result.structuredContent).toMatchObject({
+      totalMatchingEntries: 0,
+      totalMatchingDays: 0,
+      uniqueFoods: 0,
+    });
+
+    // Literal "Milk_Bar" matches only "2% Milk_Bar" and returns recentEntries
+    const literalSearch = await callMcp({ query: "Milk_Bar", includeRecentEntries: true });
+    expect(literalSearch.result.structuredContent).toMatchObject({
+      totalMatchingEntries: 1,
+      totalMatchingDays: 1,
+      uniqueFoods: 1,
+    });
+    expect(literalSearch.result.structuredContent?.recentEntries).toHaveLength(1);
+
+    // Date-range filtering
+    const janOnly = await callMcp({ startDate: "2026-01-01", endDate: "2026-01-31" });
+    expect(janOnly.result.structuredContent).toMatchObject({
+      totalMatchingEntries: 3,
+      totalMatchingDays: 2,
+      uniqueFoods: 2,
+    });
+
+    // Validation errors
+    expect((await callMcp({ startDate: "bad-date" })).result.isError).toBe(true);
+    expect((await callMcp({ startDate: "2026-12-01", endDate: "2026-01-01" })).result.isError).toBe(
+      true,
+    );
   });
 });

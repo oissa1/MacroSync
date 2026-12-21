@@ -81,6 +81,47 @@ function parseDateCell(val: unknown): string | null {
   return null;
 }
 
+function parseTimeCell(val: unknown): string | null {
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    const hh = String(val.getUTCHours()).padStart(2, "0");
+    const mm = String(val.getUTCMinutes()).padStart(2, "0");
+    const ss = String(val.getUTCSeconds()).padStart(2, "0");
+    return `${hh}:${mm}:${ss}`;
+  }
+  if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+    const frac = val - Math.floor(val);
+    const totalSeconds = Math.round(frac * 86400) % 86400;
+    const hh = String(Math.floor(totalSeconds / 3600)).padStart(2, "0");
+    const mm = String(Math.floor((totalSeconds % 3600) / 60)).padStart(2, "0");
+    const ss = String(totalSeconds % 60).padStart(2, "0");
+    return `${hh}:${mm}:${ss}`;
+  }
+  if (typeof val === "string") {
+    const s = val.trim();
+    if (!s) return null;
+    const ampmMatch = /^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)$/i.exec(s);
+    if (ampmMatch) {
+      let hh = Number(ampmMatch[1]);
+      const mm = Number(ampmMatch[2]);
+      const ss = ampmMatch[3] ? Number(ampmMatch[3]) : 0;
+      const period = ampmMatch[4]!.toLowerCase();
+      if (hh < 1 || hh > 12 || mm < 0 || mm > 59 || ss < 0 || ss > 59) return null;
+      if (period === "am" && hh === 12) hh = 0;
+      if (period === "pm" && hh !== 12) hh += 12;
+      return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+    }
+    const h24Match = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(s);
+    if (h24Match) {
+      const hh = Number(h24Match[1]);
+      const mm = Number(h24Match[2]);
+      const ss = h24Match[3] ? Number(h24Match[3]) : 0;
+      if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) return null;
+      return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+    }
+  }
+  return null;
+}
+
 function findColumn(headers: string[], predicates: Array<(norm: string) => boolean>): string | null {
   for (const pred of predicates) {
     for (const h of headers) {
@@ -172,12 +213,29 @@ export interface ParsedDailyNutrition {
   sugarGrams?: number;
 }
 
+export interface ParsedFoodLogEntry {
+  id: string;
+  date: string;
+  startTime: string;
+  name: string;
+  calories: number;
+  proteinGrams: number;
+  carbsGrams: number;
+  fatGrams: number;
+  fiberGrams: number;
+  weightGrams: number | null;
+  sodiumMg: number | null;
+  saturatedFatGrams: number | null;
+  sugarGrams: number | null;
+}
+
 export interface MacroFactorImportSummary {
   sheetsFound: string[];
   targets: Map<number, ParsedTarget>;
   expenditureByDate: Map<string, ParsedExpenditure>;
   weightsByDate: Map<string, number>;
   dailyNutritionByDate: Map<string, ParsedDailyNutrition>;
+  foodLogEntries: ParsedFoodLogEntry[];
   savedMeals: ParsedSavedMeal[];
 }
 
@@ -193,6 +251,8 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
   const expenditureByDate = new Map<string, ParsedExpenditure>();
   const weightsByDate = new Map<string, number>();
   const dailyNutritionByDate = new Map<string, ParsedDailyNutrition>();
+  const foodLogEntries: ParsedFoodLogEntry[] = [];
+  const foodLogSeqByDate = new Map<string, number>();
   const dedicatedNutritionDates = new Set<string>();
   const microsByDate = new Map<
     string,
@@ -233,16 +293,142 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
     if (!sheet) continue;
 
     const sheetNorm = normKey(sheetName);
-    // Skip item-level Food Log sheets to avoid excessive Worker CPU/memory usage and clobbering daily totals
-    if (sheetNorm === "food log" || sheetNorm.includes("food log")) {
-      continue;
-    }
-
     const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: null });
     if (rows.length === 0) continue;
 
     const headers = Object.keys(rows[0] ?? {});
     if (headers.length === 0) continue;
+
+    // 00. Item-level Food Log sheet -> nutrition_entries (mf-xlsx-food-YYYY-MM-DD-XXXX)
+    if (sheetNorm === "food log" || sheetNorm.includes("food log")) {
+      const flDateCol = findColumn(headers, [(h) => h === "date", (h) => h.startsWith("date ")]);
+      const flTimeCol = findColumn(headers, [(h) => h === "time", (h) => h.startsWith("time ")]);
+      const flNameCol = findColumn(headers, [
+        (h) => h === "food name" || h === "name",
+        (h) => h.includes("food") && h.includes("name"),
+        (h) => h === "food",
+      ]);
+      const flWeightCol = findColumn(headers, [
+        (h) => h.includes("serving weight") || h === "weight g" || h === "weight",
+      ]);
+      const flCalCol = findColumn(headers, [
+        (h) =>
+          h === "calories" ||
+          h === "calories kcal" ||
+          h === "kcal" ||
+          h === "energy" ||
+          h === "energy kcal",
+        (h) =>
+          h.includes("calorie") &&
+          !h.includes("target") &&
+          !h.includes("expenditure") &&
+          !h.includes("average") &&
+          !h.includes("goal") &&
+          !h.includes("deficit") &&
+          !h.includes("surplus"),
+      ]);
+      const flProCol = findColumn(headers, [
+        (h) => h === "protein" || h === "protein g",
+        (h) =>
+          h.includes("protein") &&
+          !h.includes("target") &&
+          !h.includes("average") &&
+          !h.includes("goal"),
+      ]);
+      const flCarbCol = findColumn(headers, [
+        (h) =>
+          h === "carbs" ||
+          h === "carbs g" ||
+          h === "carbohydrates" ||
+          h === "carbohydrates g",
+        (h) =>
+          h.includes("carb") &&
+          !h.includes("target") &&
+          !h.includes("average") &&
+          !h.includes("goal") &&
+          !h.includes("minus") &&
+          !h.includes("net") &&
+          !h.includes("fiber"),
+      ]);
+      const flFatCol = findColumn(headers, [
+        (h) => h === "fat" || h === "fat g" || h === "total fat" || h === "total fat g",
+        (h) =>
+          h.startsWith("fat ") &&
+          !h.includes("target") &&
+          !h.includes("average") &&
+          !h.includes("goal") &&
+          !h.includes("saturated") &&
+          !h.includes("trans") &&
+          !h.includes("mono") &&
+          !h.includes("poly") &&
+          !h.includes("omega"),
+      ]);
+      const flFiberCol = findColumn(headers, [
+        (h) => h === "fiber g" || h === "fiber" || h === "dietary fiber g" || h === "dietary fiber",
+        (h) =>
+          h.includes("fiber") &&
+          !h.includes("target") &&
+          !h.includes("carb") &&
+          !h.includes("minus") &&
+          !h.includes("net"),
+      ]);
+      const flSodiumCol = findColumn(headers, [
+        (h) => h.includes("sodium") && !h.includes("target"),
+      ]);
+      const flSatFatCol = findColumn(headers, [
+        (h) => h.includes("saturated fat") && !h.includes("target"),
+      ]);
+      const flSugarCol = findColumn(headers, [
+        (h) => h.includes("sugar") && !h.includes("target") && !h.includes("alcohol"),
+      ]);
+
+      if (flDateCol && flNameCol && flCalCol) {
+        for (const row of rows) {
+          const dateStr = parseDateCell(row[flDateCol]);
+          if (!dateStr) continue;
+          const rawName = row[flNameCol];
+          if (typeof rawName !== "string" || !rawName.trim()) continue;
+          const cal = parseNumber(row[flCalCol]);
+          if (cal === null || cal < 0) continue;
+          const pro = flProCol ? parseNumber(row[flProCol]) : null;
+          const carb = flCarbCol ? parseNumber(row[flCarbCol]) : null;
+          const fat = flFatCol ? parseNumber(row[flFatCol]) : null;
+          if (
+            (pro !== null && pro < 0) ||
+            (carb !== null && carb < 0) ||
+            (fat !== null && fat < 0)
+          ) {
+            continue;
+          }
+          const fiber = flFiberCol ? parseNumber(row[flFiberCol]) : null;
+          const weightVal = flWeightCol ? parseNumber(row[flWeightCol]) : null;
+          const sodium = flSodiumCol ? parseNumber(row[flSodiumCol]) : null;
+          const satFat = flSatFatCol ? parseNumber(row[flSatFatCol]) : null;
+          const sugar = flSugarCol ? parseNumber(row[flSugarCol]) : null;
+          const timeStr = (flTimeCol ? parseTimeCell(row[flTimeCol]) : null) ?? "00:00:00";
+
+          const seq = (foodLogSeqByDate.get(dateStr) ?? 0) + 1;
+          foodLogSeqByDate.set(dateStr, seq);
+
+          foodLogEntries.push({
+            id: `mf-xlsx-food-${dateStr}-${String(seq).padStart(4, "0")}`,
+            date: dateStr,
+            startTime: `${dateStr}T${timeStr}Z`,
+            name: rawName.trim(),
+            calories: round1(cal),
+            proteinGrams: round1(pro ?? 0),
+            carbsGrams: round1(carb ?? 0),
+            fatGrams: round1(fat ?? 0),
+            fiberGrams: fiber !== null && fiber >= 0 ? round1(fiber) : 0,
+            weightGrams: weightVal !== null && weightVal > 0 ? round1(weightVal) : null,
+            sodiumMg: sodium !== null && sodium >= 0 ? round1(sodium) : null,
+            saturatedFatGrams: satFat !== null && satFat >= 0 ? round1(satFat) : null,
+            sugarGrams: sugar !== null && sugar >= 0 ? round1(sugar) : null,
+          });
+        }
+      }
+      continue;
+    }
 
     const dateCol = findColumn(headers, [(h) => h === "date", (h) => h.startsWith("date ")]);
     const dayCol = findColumn(headers, [
@@ -851,6 +1037,7 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
     expenditureByDate,
     weightsByDate,
     dailyNutritionByDate,
+    foodLogEntries,
     savedMeals: Array.from(savedMealsBySlug.values()),
   };
 }
@@ -972,7 +1159,11 @@ export async function handleMacroFactorImport(request: Request, env: Env): Promi
     );
   }
 
+  const foodLogDatesSet = new Set(parsed.foodLogEntries.map((e) => e.date));
+  const foodLogDates = Array.from(foodLogDatesSet);
+
   for (const [dateStr, nut] of parsed.dailyNutritionByDate.entries()) {
+    if (foodLogDatesSet.has(dateStr)) continue;
     const id = `mf-xlsx-daily-${dateStr}`;
     statements.push(
       env.DB.prepare(
@@ -1009,6 +1200,72 @@ export async function handleMacroFactorImport(request: Request, env: Env): Promi
         nut.sugarGrams ?? null,
         nowIso,
       ),
+    );
+  }
+
+  // Clear stale mf-xlsx-food-% rows only for dates present in this import's Food Log (chunked for D1 100-param limit)
+  for (let i = 0; i < foodLogDates.length; i += 80) {
+    const chunk = foodLogDates.slice(i, i + 80);
+    const placeholders = chunk.map(() => "?").join(", ");
+    statements.push(
+      env.DB.prepare(
+        `DELETE FROM nutrition_entries WHERE user_id = ? AND id LIKE 'mf-xlsx-food-%' AND date IN (${placeholders})`,
+      ).bind(userId, ...chunk),
+    );
+  }
+
+  // Pack 5 Food Log rows per multi-row INSERT (5 * 15 = 75 bind params <= D1's 100-param limit)
+  const FOOD_LOG_ROWS_PER_STMT = 5;
+  for (let i = 0; i < parsed.foodLogEntries.length; i += FOOD_LOG_ROWS_PER_STMT) {
+    const chunk = parsed.foodLogEntries.slice(i, i + FOOD_LOG_ROWS_PER_STMT);
+    const valueTuples = chunk
+      .map(
+        () =>
+          "(?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'macrofactor-xlsx', 0, ?)",
+      )
+      .join(", ");
+    const bindings: unknown[] = [];
+    for (const entry of chunk) {
+      bindings.push(
+        userId,
+        entry.id,
+        entry.date,
+        entry.startTime,
+        entry.name,
+        entry.calories,
+        entry.proteinGrams,
+        entry.carbsGrams,
+        entry.fatGrams,
+        entry.fiberGrams,
+        entry.weightGrams,
+        entry.sodiumMg,
+        entry.saturatedFatGrams,
+        entry.sugarGrams,
+        nowIso,
+      );
+    }
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO nutrition_entries
+          (user_id, id, date, start_time, end_time, name, meal_type, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, saturated_fat_g, sugar_g, source_app, deleted, updated_at)
+         VALUES ${valueTuples}
+         ON CONFLICT(user_id, id) DO UPDATE SET
+          date = excluded.date,
+          start_time = excluded.start_time,
+          name = excluded.name,
+          calories = excluded.calories,
+          protein_g = excluded.protein_g,
+          carbs_g = excluded.carbs_g,
+          fat_g = excluded.fat_g,
+          fiber_g = excluded.fiber_g,
+          weight_g = excluded.weight_g,
+          sodium_mg = excluded.sodium_mg,
+          saturated_fat_g = excluded.saturated_fat_g,
+          sugar_g = excluded.sugar_g,
+          source_app = 'macrofactor-xlsx',
+          deleted = 0,
+          updated_at = excluded.updated_at`,
+      ).bind(...bindings),
     );
   }
 
@@ -1090,6 +1347,8 @@ export async function handleMacroFactorImport(request: Request, env: Env): Promi
     expenditureRows: parsed.expenditureByDate.size,
     weightRows: parsed.weightsByDate.size,
     nutritionDaysImported: parsed.dailyNutritionByDate.size,
+    foodLogEntriesImported: parsed.foodLogEntries.length,
+    foodLogDaysImported: foodLogDates.length,
     savedMealsImported: parsed.savedMeals.length,
   });
 
@@ -1102,6 +1361,8 @@ export async function handleMacroFactorImport(request: Request, env: Env): Promi
     weightRows: parsed.weightsByDate.size,
     nutritionDaysImported: parsed.dailyNutritionByDate.size,
     nutritionRows: parsed.dailyNutritionByDate.size,
+    foodLogEntriesImported: parsed.foodLogEntries.length,
+    foodLogDaysImported: foodLogDates.length,
     savedMealsImported: parsed.savedMeals.length,
     latestExpenditureKcal: latestExp?.expenditure_kcal ?? null,
     latestTrendWeightKg: latestExp?.trend_weight_kg ?? null,

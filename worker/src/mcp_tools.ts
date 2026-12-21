@@ -1,6 +1,7 @@
 import {
   applyTargetOverrides,
   deduplicateScaleWeightsByDate,
+  filterPreferredNutritionRowsForDate,
   formatSavedMeal,
   getEffectiveFiberGoal,
   getSyncQueueStatus,
@@ -412,6 +413,48 @@ export const MCP_TOOLS: McpToolDefinition[] = [
       },
     },
   },
+  {
+    name: "search_food_history",
+    title: "Search Food History & Top Foods",
+    description:
+      "Searches and aggregates item-level food log history across all time or a date range (combining Health Connect logs and imported MacroFactor Food Log items without double-counting, excluding daily-total summaries). Use this for questions like 'which foods did I eat the most?', 'how often did I eat X?', or top foods by calories/protein/fiber/sodium.",
+    scope: "macros:read",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        query: {
+          type: "string",
+          maxLength: 200,
+          description: "Optional case-insensitive substring filter on food name. Omit to rank across all foods.",
+        },
+        startDate: {
+          type: "string",
+          description: "Optional start date (YYYY-MM-DD, inclusive).",
+        },
+        endDate: {
+          type: "string",
+          description: "Optional end date (YYYY-MM-DD, inclusive).",
+        },
+        sortBy: {
+          type: "string",
+          enum: ["count", "days", "calories", "protein", "carbs", "fat", "fiber", "sodium", "recent"],
+          description: "Metric to rank grouped foods by (default 'count').",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Maximum grouped foods (and recent entries if requested) to return (default 25).",
+        },
+        includeRecentEntries: {
+          type: "boolean",
+          description: "If true, also returns up to limit most recent matching individual log entries (default false).",
+        },
+      },
+    },
+  },
 ];
 
 export const TOOLS_BY_NAME = new Map<string, McpToolDefinition>(
@@ -716,11 +759,7 @@ async function buildDaySummary(
     ]);
 
   const latestWeight = pickPreferredWeightForDate(latestWeightRows.results ?? []);
-  const rawSyncedMeals = syncedMealsRes.results ?? [];
-  const hasNonXlsxMeals = rawSyncedMeals.some((m) => !isXlsxNutritionRow(m));
-  const syncedMeals = hasNonXlsxMeals
-    ? rawSyncedMeals.filter((m) => !isXlsxNutritionRow(m))
-    : rawSyncedMeals;
+  const syncedMeals = filterPreferredNutritionRowsForDate(syncedMealsRes.results ?? []);
   const syncedIds = new Set(syncedMeals.map((m) => m.id));
   const dedupedPendingMeals = pendingMeals.filter(
     (p) => !p.hcRecordId || !syncedIds.has(p.hcRecordId),
@@ -898,11 +937,7 @@ export async function dispatchTool(
         getPendingNutritionForDate(env.DB, userId, date),
       ]);
 
-      const rawSyncedEntries = syncedRes.results ?? [];
-      const hasNonXlsxEntries = rawSyncedEntries.some((m) => !isXlsxNutritionRow(m));
-      const syncedEntries = hasNonXlsxEntries
-        ? rawSyncedEntries.filter((m) => !isXlsxNutritionRow(m))
-        : rawSyncedEntries;
+      const syncedEntries = filterPreferredNutritionRowsForDate(syncedRes.results ?? []);
 
       return {
         date,
@@ -953,7 +988,11 @@ export async function dispatchTool(
       const [aggRes, targetsRes, pendingRes, targetOverrides] = await Promise.all([
         env.DB.prepare(
           `SELECT date,
-            CASE WHEN id LIKE 'mf-xlsx-%' OR COALESCE(source_app, '') = 'macrofactor-xlsx' THEN 1 ELSE 0 END AS is_xlsx,
+            CASE
+              WHEN id LIKE 'mf-xlsx-daily-%' THEN 2
+              WHEN id LIKE 'mf-xlsx-%' OR COALESCE(source_app, '') = 'macrofactor-xlsx' THEN 1
+              ELSE 0
+            END AS source_tier,
             SUM(calories) AS calories,
             SUM(protein_g) AS protein_g,
             SUM(carbs_g) AS carbs_g,
@@ -962,13 +1001,13 @@ export async function dispatchTool(
             COUNT(*) AS entry_count
            FROM nutrition_entries
            WHERE user_id = ? AND date >= ? AND date <= ? AND deleted = 0
-           GROUP BY date, is_xlsx
-           ORDER BY date ASC, is_xlsx ASC`,
+           GROUP BY date, source_tier
+           ORDER BY date ASC, source_tier ASC`,
         )
           .bind(userId, startDate, endDate)
           .all<{
             date: string;
-            is_xlsx: number;
+            source_tier: number;
             calories: number;
             protein_g: number;
             carbs_g: number;
@@ -1003,7 +1042,7 @@ export async function dispatchTool(
       >();
 
       for (const r of aggRes.results ?? []) {
-        if (r.is_xlsx === 1 && dayTotals.has(r.date)) {
+        if (dayTotals.has(r.date)) {
           continue;
         }
         dayTotals.set(r.date, {
@@ -1381,7 +1420,7 @@ export async function dispatchTool(
 
       if (isXlsxNutritionRow(row)) {
         throw new ToolValidationError(
-          "Imported MacroFactor spreadsheet summaries cannot be edited or deleted individually; re-import an updated spreadsheet or edit in MacroFactor.",
+          "Imported MacroFactor spreadsheet entries cannot be edited or deleted individually; re-import an updated spreadsheet or edit in MacroFactor.",
         );
       }
 
@@ -1518,7 +1557,7 @@ export async function dispatchTool(
 
       if (isXlsxNutritionRow(row)) {
         throw new ToolValidationError(
-          "Imported MacroFactor spreadsheet summaries cannot be edited or deleted individually; re-import an updated spreadsheet or edit in MacroFactor.",
+          "Imported MacroFactor spreadsheet entries cannot be edited or deleted individually; re-import an updated spreadsheet or edit in MacroFactor.",
         );
       }
 
@@ -2143,19 +2182,23 @@ export async function dispatchTool(
       const [aggRes, targetsRes, pendingRes, expRes, targetOverrides] = await Promise.all([
         env.DB.prepare(
           `SELECT date,
-            CASE WHEN id LIKE 'mf-xlsx-%' OR COALESCE(source_app, '') = 'macrofactor-xlsx' THEN 1 ELSE 0 END AS is_xlsx,
+            CASE
+              WHEN id LIKE 'mf-xlsx-daily-%' THEN 2
+              WHEN id LIKE 'mf-xlsx-%' OR COALESCE(source_app, '') = 'macrofactor-xlsx' THEN 1
+              ELSE 0
+            END AS source_tier,
             SUM(calories) AS calories,
             SUM(protein_g) AS protein_g,
             COUNT(*) AS entry_count
            FROM nutrition_entries
            WHERE user_id = ? AND date >= ? AND date <= ? AND deleted = 0
-           GROUP BY date, is_xlsx
-           ORDER BY date ASC, is_xlsx ASC`,
+           GROUP BY date, source_tier
+           ORDER BY date ASC, source_tier ASC`,
         )
           .bind(userId, weekStartDate, weekEndDate)
           .all<{
             date: string;
-            is_xlsx: number;
+            source_tier: number;
             calories: number;
             protein_g: number;
             entry_count: number;
@@ -2200,7 +2243,7 @@ export async function dispatchTool(
         { calories: number; proteinGrams: number; entryCount: number }
       >();
       for (const r of aggRes.results ?? []) {
-        if (r.is_xlsx === 1 && intakeByDate.has(r.date)) {
+        if (intakeByDate.has(r.date)) {
           continue;
         }
         intakeByDate.set(r.date, {
@@ -2317,6 +2360,259 @@ export async function dispatchTool(
           netVsExpCount > 0 ? round1(netVsExpSum) : null,
         days,
       };
+    }
+
+    case "search_food_history": {
+      const rawQuery = typeof args.query === "string" ? args.query.trim() : "";
+      const rawStartDate =
+        typeof args.startDate === "string" && args.startDate.trim()
+          ? args.startDate.trim()
+          : null;
+      const rawEndDate =
+        typeof args.endDate === "string" && args.endDate.trim()
+          ? args.endDate.trim()
+          : null;
+      if (rawStartDate !== null && !isValidDateString(rawStartDate)) {
+        throw new ToolValidationError("startDate must be a valid YYYY-MM-DD string.");
+      }
+      if (rawEndDate !== null && !isValidDateString(rawEndDate)) {
+        throw new ToolValidationError("endDate must be a valid YYYY-MM-DD string.");
+      }
+      if (rawStartDate !== null && rawEndDate !== null && rawStartDate > rawEndDate) {
+        throw new ToolValidationError("startDate must be on or before endDate.");
+      }
+
+      const sortBy = typeof args.sortBy === "string" ? args.sortBy : "count";
+      const limit = typeof args.limit === "number" ? args.limit : 25;
+      const includeRecentEntries = args.includeRecentEntries === true;
+
+      const orderBySqlMap: Record<string, string> = {
+        count: "times_logged DESC, days_logged DESC, total_calories DESC",
+        days: "days_logged DESC, times_logged DESC, total_calories DESC",
+        calories: "total_calories DESC, times_logged DESC",
+        protein: "total_protein_g DESC, times_logged DESC",
+        carbs: "total_carbs_g DESC, times_logged DESC",
+        fat: "total_fat_g DESC, times_logged DESC",
+        fiber: "total_fiber_g DESC, times_logged DESC",
+        sodium: "total_sodium_mg DESC, times_logged DESC",
+        recent: "last_date DESC, times_logged DESC",
+      };
+      const orderBySql = orderBySqlMap[sortBy] ?? orderBySqlMap.count!;
+
+      const dateClauses: string[] = [];
+      const dateBindings: unknown[] = [];
+      if (rawStartDate !== null) {
+        dateClauses.push("AND date >= ?");
+        dateBindings.push(rawStartDate);
+      }
+      if (rawEndDate !== null) {
+        dateClauses.push("AND date <= ?");
+        dateBindings.push(rawEndDate);
+      }
+      const dateSql = dateClauses.join(" ");
+
+      let querySql = "";
+      const queryBindings: unknown[] = [];
+      if (rawQuery) {
+        const escaped = rawQuery
+          .toLowerCase()
+          .replace(/\\/g, "\\\\")
+          .replace(/%/g, "\\%")
+          .replace(/_/g, "\\_");
+        querySql = "AND LOWER(name) LIKE ? ESCAPE '\\'";
+        queryBindings.push(`%${escaped}%`);
+      }
+
+      const cteSql = `
+        WITH hc_dates AS (
+          SELECT DISTINCT date
+          FROM nutrition_entries
+          WHERE user_id = ? AND deleted = 0
+            AND id NOT LIKE 'mf-xlsx-%'
+            AND COALESCE(source_app, '') != 'macrofactor-xlsx'
+            ${dateSql}
+        ),
+        effective_foods AS (
+          SELECT *
+          FROM nutrition_entries
+          WHERE user_id = ? AND deleted = 0
+            AND id NOT LIKE 'mf-xlsx-daily-%'
+            ${dateSql}
+            AND (
+              (id NOT LIKE 'mf-xlsx-%' AND COALESCE(source_app, '') != 'macrofactor-xlsx')
+              OR date NOT IN (SELECT date FROM hc_dates)
+            )
+            ${querySql}
+        )`;
+      const cteBindings: unknown[] = [
+        userId,
+        ...dateBindings,
+        userId,
+        ...dateBindings,
+        ...queryBindings,
+      ];
+
+      const summaryPromise = env.DB.prepare(
+        `${cteSql}
+         SELECT
+           COUNT(*) AS total_entries,
+           COUNT(DISTINCT date) AS total_days,
+           COUNT(DISTINCT LOWER(TRIM(name))) AS unique_foods,
+           MIN(date) AS earliest_date,
+           MAX(date) AS latest_date,
+           COALESCE(SUM(calories), 0) AS total_calories,
+           COALESCE(SUM(protein_g), 0) AS total_protein_g
+         FROM effective_foods`,
+      )
+        .bind(...cteBindings)
+        .first<{
+          total_entries: number;
+          total_days: number;
+          unique_foods: number;
+          earliest_date: string | null;
+          latest_date: string | null;
+          total_calories: number;
+          total_protein_g: number;
+        }>();
+
+      const foodsPromise = env.DB.prepare(
+        `${cteSql}
+         SELECT
+           LOWER(TRIM(name)) AS norm_name,
+           MAX(name) AS name,
+           COUNT(*) AS times_logged,
+           COUNT(DISTINCT date) AS days_logged,
+           MIN(date) AS first_date,
+           MAX(date) AS last_date,
+           SUM(calories) AS total_calories,
+           AVG(calories) AS avg_calories,
+           SUM(protein_g) AS total_protein_g,
+           AVG(protein_g) AS avg_protein_g,
+           SUM(carbs_g) AS total_carbs_g,
+           AVG(carbs_g) AS avg_carbs_g,
+           SUM(fat_g) AS total_fat_g,
+           AVG(fat_g) AS avg_fat_g,
+           SUM(COALESCE(fiber_g, 0)) AS total_fiber_g,
+           AVG(COALESCE(fiber_g, 0)) AS avg_fiber_g,
+           SUM(COALESCE(sodium_mg, 0)) AS total_sodium_mg,
+           AVG(weight_g) AS avg_weight_g
+         FROM effective_foods
+         GROUP BY norm_name
+         ORDER BY ${orderBySql}
+         LIMIT ?`,
+      )
+        .bind(...cteBindings, limit)
+        .all<{
+          norm_name: string;
+          name: string;
+          times_logged: number;
+          days_logged: number;
+          first_date: string;
+          last_date: string;
+          total_calories: number;
+          avg_calories: number;
+          total_protein_g: number;
+          avg_protein_g: number;
+          total_carbs_g: number;
+          avg_carbs_g: number;
+          total_fat_g: number;
+          avg_fat_g: number;
+          total_fiber_g: number;
+          avg_fiber_g: number;
+          total_sodium_mg: number;
+          avg_weight_g: number | null;
+        }>();
+
+      const recentPromise = includeRecentEntries
+        ? env.DB.prepare(
+            `${cteSql}
+             SELECT id, date, start_time, name, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, source_app
+             FROM effective_foods
+             ORDER BY date DESC, start_time DESC
+             LIMIT ?`,
+          )
+            .bind(...cteBindings, limit)
+            .all<{
+              id: string;
+              date: string;
+              start_time: string;
+              name: string;
+              calories: number;
+              protein_g: number;
+              carbs_g: number;
+              fat_g: number;
+              fiber_g: number | null;
+              weight_g: number | null;
+              sodium_mg: number | null;
+              source_app: string | null;
+            }>()
+        : Promise.resolve(null);
+
+      const [summary, foodsRes, recentRes] = await Promise.all([
+        summaryPromise,
+        foodsPromise,
+        recentPromise,
+      ]);
+
+      const foods = (foodsRes.results ?? []).map((f) => ({
+        name: f.name,
+        timesLogged: Number(f.times_logged),
+        daysLogged: Number(f.days_logged),
+        firstDate: f.first_date,
+        lastDate: f.last_date,
+        totalCalories: round1(f.total_calories),
+        avgCalories: round1(f.avg_calories),
+        totalProteinGrams: round1(f.total_protein_g),
+        avgProteinGrams: round1(f.avg_protein_g),
+        totalCarbsGrams: round1(f.total_carbs_g),
+        avgCarbsGrams: round1(f.avg_carbs_g),
+        totalFatGrams: round1(f.total_fat_g),
+        avgFatGrams: round1(f.avg_fat_g),
+        totalFiberGrams: round1(f.total_fiber_g),
+        avgFiberGrams: round1(f.avg_fiber_g),
+        totalSodiumMg: round1(f.total_sodium_mg),
+        ...(f.avg_weight_g !== null && f.avg_weight_g !== undefined
+          ? { avgWeightGrams: round1(f.avg_weight_g) }
+          : {}),
+      }));
+
+      const result: Record<string, unknown> = {
+        query: rawQuery || null,
+        startDate: rawStartDate,
+        endDate: rawEndDate,
+        sortBy,
+        totalMatchingEntries: Number(summary?.total_entries ?? 0),
+        totalMatchingDays: Number(summary?.total_days ?? 0),
+        uniqueFoods: Number(summary?.unique_foods ?? 0),
+        earliestDate: summary?.earliest_date ?? null,
+        latestDate: summary?.latest_date ?? null,
+        totalCalories: round1(summary?.total_calories ?? 0),
+        totalProteinGrams: round1(summary?.total_protein_g ?? 0),
+        foods,
+      };
+
+      if (includeRecentEntries && recentRes) {
+        result.recentEntries = (recentRes.results ?? []).map((e) => ({
+          id: e.id,
+          date: e.date,
+          startTime: e.start_time,
+          name: e.name,
+          calories: round1(e.calories),
+          proteinGrams: round1(e.protein_g),
+          carbsGrams: round1(e.carbs_g),
+          fatGrams: round1(e.fat_g),
+          fiberGrams: round1(e.fiber_g ?? 0),
+          ...(e.weight_g !== null && e.weight_g !== undefined
+            ? { weightGrams: round1(e.weight_g) }
+            : {}),
+          ...(e.sodium_mg !== null && e.sodium_mg !== undefined
+            ? { sodiumMg: round1(e.sodium_mg) }
+            : {}),
+          sourceApp: e.source_app,
+        }));
+      }
+
+      return result;
     }
 
     default:
