@@ -120,6 +120,7 @@ import com.omarissa.macrosync.data.SavedMealDto
 import com.omarissa.macrosync.data.SettingsStore
 import com.omarissa.macrosync.data.TargetOverridesDto
 import com.omarissa.macrosync.data.TodayFoodEntry
+import com.omarissa.macrosync.data.formatCompactGrams
 import com.omarissa.macrosync.health.HealthConnectAvailability
 import com.omarissa.macrosync.health.HealthConnectHelper
 import com.omarissa.macrosync.health.HealthConnectMappers
@@ -371,11 +372,18 @@ private fun MacroSyncScreen(
                     onDeleteEntry = viewModel::deleteFoodEntry,
                     onLogEntryAgainToday = viewModel::logFoodEntryAgainToday,
                     onSaveEntryAsSavedMeal = { entry ->
-                        val (cleanName, parsedWeight) = extractTrailingWeightGrams(entry.name)
+                        val hasStructuredPortion = entry.weightGrams != null || !entry.servingLabel.isNullOrBlank()
+                        val (cleanName, parsedWeight) = if (hasStructuredPortion) {
+                            entry.name to entry.weightGrams
+                        } else {
+                            extractTrailingWeightGrams(entry.name)
+                        }
+                        val servingLabel = entry.servingLabel?.trim()?.takeIf { it.isNotEmpty() } ?: "1 serving"
                         viewModel.upsertSavedMeal(
                             id = null,
                             name = cleanName,
-                            servingLabel = "1 serving",
+                            brand = entry.brand,
+                            servingLabel = servingLabel,
                             servingWeightGrams = parsedWeight,
                             calories = entry.calories,
                             proteinGrams = entry.proteinGrams,
@@ -404,9 +412,11 @@ private fun MacroSyncScreen(
                     showQuickAddSheet = false
                 }
             },
-            onLogCustomMeal = { name, calories, protein, carbs, fat, fiber, weightGrams ->
+            onLogCustomMeal = { name, brand, servingLabel, calories, protein, carbs, fat, fiber, weightGrams ->
                 viewModel.logQuickCustomMeal(
                     name = name,
+                    brand = brand,
+                    servingLabel = servingLabel,
                     calories = calories,
                     proteinGrams = protein,
                     carbsGrams = carbs,
@@ -442,10 +452,11 @@ private fun MacroSyncScreen(
             isBusy = state.isManagingSavedMeal,
             onDismiss = { showSavedMealsManagerSheet = false },
             onRetry = viewModel::loadSavedMeals,
-            onUpsertMeal = { id, name, servingLabel, servingWeightGrams, cal, pro, carb, fat, fiber, onDone ->
+            onUpsertMeal = { id, name, brand, servingLabel, servingWeightGrams, cal, pro, carb, fat, fiber, onDone ->
                 viewModel.upsertSavedMeal(
                     id = id,
                     name = name,
+                    brand = brand,
                     servingLabel = servingLabel,
                     servingWeightGrams = servingWeightGrams,
                     calories = cal,
@@ -480,7 +491,7 @@ internal fun HomeContent(
     onOpenHelpFaq: () -> Unit,
     onOpenSettings: () -> Unit,
     onStepDate: (Int) -> Unit,
-    onEditEntry: (TodayFoodEntry, String, Double, Double, Double, Double, Double) -> Unit,
+    onEditEntry: (TodayFoodEntry, String, String?, String?, Double?, Double, Double, Double, Double, Double) -> Unit,
     onDeleteEntry: (TodayFoodEntry) -> Unit,
     onLogEntryAgainToday: (TodayFoodEntry) -> Unit,
     onSaveEntryAsSavedMeal: (TodayFoodEntry) -> Unit
@@ -538,6 +549,7 @@ internal fun HomeContent(
 
         FoodLogCard(
             entries = state.todayEntries,
+            isLoading = state.isLoadingFoodLog,
             selectedDayOffset = state.selectedDayOffset,
             selectedDateLabel = state.selectedDateLabel,
             canStepBackward = state.canStepBackward,
@@ -1381,6 +1393,7 @@ private fun LiveStatusCard(
 @Composable
 private fun FoodLogCard(
     entries: List<TodayFoodEntry>,
+    isLoading: Boolean = false,
     selectedDayOffset: Int,
     selectedDateLabel: String,
     canStepBackward: Boolean,
@@ -1388,7 +1401,7 @@ private fun FoodLogCard(
     deletingEntryId: String?,
     editingEntryId: String?,
     onStepDate: (Int) -> Unit,
-    onEditEntry: (TodayFoodEntry, String, Double, Double, Double, Double, Double) -> Unit,
+    onEditEntry: (TodayFoodEntry, String, String?, String?, Double?, Double, Double, Double, Double, Double) -> Unit,
     onDeleteEntry: (TodayFoodEntry) -> Unit,
     onLogEntryAgainToday: (TodayFoodEntry) -> Unit,
     onSaveEntryAsSavedMeal: (TodayFoodEntry) -> Unit
@@ -1476,9 +1489,9 @@ private fun FoodLogCard(
         EditFoodEntryDialog(
             entry = entry,
             onDismiss = { pendingEditEntry = null },
-            onSave = { name, calories, protein, carbs, fat, fiber ->
+            onSave = { name, brand, servingLabel, weightGrams, calories, protein, carbs, fat, fiber ->
                 pendingEditEntry = null
-                onEditEntry(entry, name, calories, protein, carbs, fat, fiber)
+                onEditEntry(entry, name, brand, servingLabel, weightGrams, calories, protein, carbs, fat, fiber)
             }
         )
     }
@@ -1549,31 +1562,51 @@ private fun FoodLogCard(
                 }
             }
 
-            if (entries.isEmpty()) {
-                Text(
-                    text = if (selectedDayOffset == 0) {
-                        "No foods logged today yet."
-                    } else {
-                        "No foods logged for $selectedDateLabel."
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            } else {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    entries.forEachIndexed { index, entry ->
-                        if (index > 0) {
-                            HorizontalDivider()
-                        }
-                        FoodEntryRow(
-                            entry = entry,
-                            isDeleting = deletingEntryId == entry.hcRecordId,
-                            isEditing = editingEntryId == entry.hcRecordId,
-                            actionsEnabled = deletingEntryId == null && editingEntryId == null,
-                            onRowClick = { pendingActionEntry = entry },
-                            onEditClick = { pendingEditEntry = entry },
-                            onDeleteClick = { pendingDeleteEntry = entry }
+            when {
+                isLoading && entries.isEmpty() -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 16.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Spacer(modifier = Modifier.size(10.dp))
+                        Text(
+                            text = "Loading food log…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                }
+                entries.isEmpty() -> {
+                    Text(
+                        text = if (selectedDayOffset == 0) {
+                            "No foods logged today yet."
+                        } else {
+                            "No foods logged for $selectedDateLabel."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                else -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        entries.forEachIndexed { index, entry ->
+                            if (index > 0) {
+                                HorizontalDivider()
+                            }
+                            FoodEntryRow(
+                                entry = entry,
+                                isDeleting = deletingEntryId == entry.hcRecordId,
+                                isEditing = editingEntryId == entry.hcRecordId,
+                                actionsEnabled = deletingEntryId == null && editingEntryId == null,
+                                onRowClick = { pendingActionEntry = entry },
+                                onEditClick = { pendingEditEntry = entry },
+                                onDeleteClick = { pendingDeleteEntry = entry }
+                            )
+                        }
                     }
                 }
             }
@@ -1591,8 +1624,18 @@ private fun FoodEntryRow(
     onEditClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
-    val isMacroSync = entry.sourceApp == TodayFoodEntry.MACROSYNC_PACKAGE
+    val isMacroSync = entry.sourceApp == TodayFoodEntry.MACROSYNC_PACKAGE ||
+        entry.sourceApp == TodayFoodEntry.GEMINI_PENDING_SOURCE ||
+        entry.sourceApp == TodayFoodEntry.MACROSYNC_PENDING_SOURCE
     val sourceLabel = HealthConnectMappers.formatSourceAppLabel(entry.sourceApp)
+    val hasStructuredPortion = entry.weightGrams != null || !entry.servingLabel.isNullOrBlank()
+    val (displayName, portionLabel) = if (hasStructuredPortion) {
+        entry.name to entry.formatPortionLabel()
+    } else {
+        val (cleanName, legacyWeight) = extractTrailingWeightGrams(entry.name)
+        cleanName to legacyWeight?.let { formatCompactGrams(it) }
+    }
+    val brandText = entry.brand?.trim()?.takeIf { it.isNotEmpty() }
 
     Row(
         modifier = Modifier
@@ -1606,14 +1649,14 @@ private fun FoodEntryRow(
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Text(
-                text = entry.name,
+                text = displayName,
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Bold,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
@@ -1636,14 +1679,50 @@ private fun FoodEntryRow(
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                     )
                 }
+                if (brandText != null) {
+                    Text(
+                        text = brandText,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    Text(
+                        text = "•",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 Text(
                     text = entry.timeLabel,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (entry.isPending) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                    ) {
+                        Text(
+                            text = "Syncing…",
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+            val macroLine = buildString {
+                append("${entry.calories.roundToInt()} kcal • ${entry.proteinGrams.roundToInt()}P • ${entry.carbsGrams.roundToInt()}C • ${entry.fatGrams.roundToInt()}F • ${entry.fiberGrams.roundToInt()}f")
+                if (!portionLabel.isNullOrBlank()) {
+                    append(" • ")
+                    append(portionLabel)
+                }
             }
             Text(
-                text = "${entry.calories.roundToInt()} kcal • ${entry.proteinGrams.roundToInt()}P • ${entry.carbsGrams.roundToInt()}C • ${entry.fatGrams.roundToInt()}F • ${entry.fiberGrams.roundToInt()}f",
+                text = macroLine,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1702,10 +1781,30 @@ internal fun extractTrailingWeightGrams(rawName: String): Pair<String, Double?> 
 private fun EditFoodEntryDialog(
     entry: TodayFoodEntry,
     onDismiss: () -> Unit,
-    onSave: (name: String, calories: Double, protein: Double, carbs: Double, fat: Double, fiber: Double) -> Unit
+    onSave: (
+        name: String,
+        brand: String?,
+        servingLabel: String?,
+        weightGrams: Double?,
+        calories: Double,
+        protein: Double,
+        carbs: Double,
+        fat: Double,
+        fiber: Double
+    ) -> Unit
 ) {
-    val (cleanName, initialWeight) = remember(entry.hcRecordId) { extractTrailingWeightGrams(entry.name) }
+    val hasStructuredPortion = entry.weightGrams != null || !entry.servingLabel.isNullOrBlank()
+    val (cleanName, parsedLegacyWeight) = remember(entry.hcRecordId) {
+        if (hasStructuredPortion) {
+            entry.name to null
+        } else {
+            extractTrailingWeightGrams(entry.name)
+        }
+    }
+    val initialWeight = entry.weightGrams ?: parsedLegacyWeight
     var name by remember(entry.hcRecordId) { mutableStateOf(cleanName) }
+    var brand by remember(entry.hcRecordId) { mutableStateOf(entry.brand ?: "") }
+    var servingLabel by remember(entry.hcRecordId) { mutableStateOf(entry.servingLabel ?: "") }
     var weight by remember(entry.hcRecordId) {
         mutableStateOf(initialWeight?.let { formatEditableNumber(it) } ?: "")
     }
@@ -1746,15 +1845,22 @@ private fun EditFoodEntryDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                OutlinedTextField(
+                    value = brand,
+                    onValueChange = { brand = it },
+                    label = { Text("Brand (opt)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedTextField(
-                        value = calories,
-                        onValueChange = { calories = it },
-                        label = { Text("Calories (kcal)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        value = servingLabel,
+                        onValueChange = { servingLabel = it },
+                        label = { Text("Serving (opt)") },
+                        placeholder = { Text("1 bowl") },
                         singleLine = true,
                         modifier = Modifier.weight(1f)
                     )
@@ -1786,6 +1892,14 @@ private fun EditFoodEntryDialog(
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
+                OutlinedTextField(
+                    value = calories,
+                    onValueChange = { calories = it },
+                    label = { Text("Calories (kcal)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1835,13 +1949,11 @@ private fun EditFoodEntryDialog(
                 enabled = canSave,
                 onClick = {
                     if (canSave) {
-                        val finalName = if (parsedWeight != null && parsedWeight > 0.0) {
-                            "${name.trim()} (${formatEditableNumber(parsedWeight)}g)"
-                        } else {
-                            name.trim()
-                        }
                         onSave(
-                            finalName,
+                            name.trim(),
+                            brand.trim().takeIf { it.isNotEmpty() },
+                            servingLabel.trim().takeIf { it.isNotEmpty() },
+                            parsedWeight,
                             parsedCalories!!,
                             parsedProtein!!,
                             parsedCarbs!!,
@@ -1874,7 +1986,7 @@ private fun QuickAddMealBottomSheet(
     onDismiss: () -> Unit,
     onRetryLoadSavedMeals: () -> Unit,
     onLogSavedMeal: (SavedMealDto, Double, Double?) -> Unit,
-    onLogCustomMeal: (name: String, calories: Double, protein: Double, carbs: Double, fat: Double, fiber: Double, weightGrams: Double?) -> Unit
+    onLogCustomMeal: (name: String, brand: String?, servingLabel: String?, calories: Double, protein: Double, carbs: Double, fat: Double, fiber: Double, weightGrams: Double?) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -1936,7 +2048,7 @@ internal fun QuickAddMealSheetContent(
     isLogging: Boolean,
     onRetryLoadSavedMeals: () -> Unit,
     onLogSavedMeal: (SavedMealDto, Double, Double?) -> Unit,
-    onLogCustomMeal: (name: String, calories: Double, protein: Double, carbs: Double, fat: Double, fiber: Double, weightGrams: Double?) -> Unit,
+    onLogCustomMeal: (name: String, brand: String?, servingLabel: String?, calories: Double, protein: Double, carbs: Double, fat: Double, fiber: Double, weightGrams: Double?) -> Unit,
     initialSelectedTab: Int = 0,
     initialSelectedMealId: String? = null,
     initialPortionUnit: String = "serving",
@@ -1956,6 +2068,8 @@ internal fun QuickAddMealSheetContent(
     }
 
     var customName by rememberSaveable { mutableStateOf("") }
+    var customBrand by rememberSaveable { mutableStateOf("") }
+    var customServingLabel by rememberSaveable { mutableStateOf("") }
     var customCalories by rememberSaveable { mutableStateOf("") }
     var customWeightGrams by rememberSaveable { mutableStateOf("") }
     var customProtein by rememberSaveable { mutableStateOf("") }
@@ -2019,15 +2133,22 @@ internal fun QuickAddMealSheetContent(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    OutlinedTextField(
+                        value = customBrand,
+                        onValueChange = { customBrand = it },
+                        label = { Text("Brand (opt)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         OutlinedTextField(
-                            value = customCalories,
-                            onValueChange = { customCalories = it },
-                            label = { Text("Calories (kcal)") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            value = customServingLabel,
+                            onValueChange = { customServingLabel = it },
+                            label = { Text("Serving (opt)") },
+                            placeholder = { Text("1 bowl") },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
@@ -2040,6 +2161,14 @@ internal fun QuickAddMealSheetContent(
                             modifier = Modifier.weight(1f)
                         )
                     }
+                    OutlinedTextField(
+                        value = customCalories,
+                        onValueChange = { customCalories = it },
+                        label = { Text("Calories (kcal)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -2087,6 +2216,8 @@ internal fun QuickAddMealSheetContent(
                             if (canLog) {
                                 onLogCustomMeal(
                                     customName.trim(),
+                                    customBrand.trim().takeIf { it.isNotEmpty() },
+                                    customServingLabel.trim().takeIf { it.isNotEmpty() },
                                     cal!!,
                                     pro!!,
                                     carb!!,
@@ -2177,6 +2308,7 @@ internal fun QuickAddMealSheetContent(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 val baseParts = buildList {
+                                    selectedMeal.brand?.takeIf { it.isNotBlank() }?.let { add(it) }
                                     selectedMeal.servingLabel?.takeIf { it.isNotBlank() }?.let { add(it) }
                                     servingWeight?.let { add(formatPortionGrams(it)) }
                                 }
@@ -2349,6 +2481,7 @@ internal fun QuickAddMealSheetContent(
                         } else {
                             savedMeals.filter { meal ->
                                 meal.name.lowercase(Locale.US).contains(q) ||
+                                    (meal.brand?.lowercase(Locale.US)?.contains(q) == true) ||
                                     (meal.servingLabel?.lowercase(Locale.US)?.contains(q) == true) ||
                                     (meal.notes?.lowercase(Locale.US)?.contains(q) == true)
                             }
@@ -2442,6 +2575,7 @@ internal fun QuickAddMealSheetContent(
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 val subtitleParts = buildList {
+                                                    meal.brand?.takeIf { it.isNotBlank() }?.let { add(it) }
                                                     meal.servingLabel?.takeIf { it.isNotBlank() }?.let { add(it) }
                                                     servingWeight?.let { w ->
                                                         val wStr = formatPortionGrams(w)
@@ -2903,6 +3037,7 @@ private fun SavedMealsManagerBottomSheet(
     onUpsertMeal: (
         id: String?,
         name: String,
+        brand: String?,
         servingLabel: String?,
         servingWeightGrams: Double?,
         calories: Double,
@@ -2930,11 +3065,12 @@ private fun SavedMealsManagerBottomSheet(
                     editingMeal = null
                 }
             },
-            onSave = { name, servingLabel, servingWeightGrams, cal, pro, carb, fat, fiber ->
+            onSave = { name, brand, servingLabel, servingWeightGrams, cal, pro, carb, fat, fiber ->
                 val targetId = editingMeal?.id
                 onUpsertMeal(
                     targetId,
                     name,
+                    brand,
                     servingLabel,
                     servingWeightGrams,
                     cal,
@@ -3027,6 +3163,7 @@ private fun SavedMealsManagerBottomSheet(
                 } else {
                     savedMeals.filter { meal ->
                         meal.name.lowercase(Locale.US).contains(q) ||
+                            (meal.brand?.lowercase(Locale.US)?.contains(q) == true) ||
                             (meal.servingLabel?.lowercase(Locale.US)?.contains(q) == true) ||
                             (meal.notes?.lowercase(Locale.US)?.contains(q) == true)
                     }
@@ -3109,6 +3246,7 @@ private fun SavedMealsManagerBottomSheet(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         val metaParts = buildList {
+                                            meal.brand?.takeIf { it.isNotBlank() }?.let { add(it) }
                                             meal.servingLabel?.takeIf { it.isNotBlank() }?.let { add(it) }
                                             meal.servingWeightGrams?.takeIf { it > 0.0 }?.let { w ->
                                                 val wStr = "${formatEditableNumber(w)}g"
@@ -3169,6 +3307,7 @@ private fun EditSavedMealDialog(
     onDismiss: () -> Unit,
     onSave: (
         name: String,
+        brand: String?,
         servingLabel: String?,
         servingWeightGrams: Double?,
         calories: Double,
@@ -3179,6 +3318,7 @@ private fun EditSavedMealDialog(
     ) -> Unit
 ) {
     var name by remember(initialMeal?.id) { mutableStateOf(initialMeal?.name ?: "") }
+    var brand by remember(initialMeal?.id) { mutableStateOf(initialMeal?.brand ?: "") }
     var servingLabel by remember(initialMeal?.id) { mutableStateOf(initialMeal?.servingLabel ?: "") }
     var servingWeight by remember(initialMeal?.id) {
         mutableStateOf(initialMeal?.servingWeightGrams?.let { formatEditableNumber(it) } ?: "")
@@ -3228,6 +3368,13 @@ private fun EditSavedMealDialog(
                     value = name,
                     onValueChange = { name = it },
                     label = { Text("Name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = brand,
+                    onValueChange = { brand = it },
+                    label = { Text("Brand (opt)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -3311,6 +3458,7 @@ private fun EditSavedMealDialog(
                     if (canSave) {
                         onSave(
                             name.trim(),
+                            brand.trim().takeIf { it.isNotEmpty() },
                             servingLabel.trim().takeIf { it.isNotEmpty() },
                             weightVal,
                             calVal!!,

@@ -14,6 +14,7 @@ import com.omarissa.macrosync.data.SavedMealDto
 import com.omarissa.macrosync.data.SettingsStore
 import com.omarissa.macrosync.data.StatusSummary
 import com.omarissa.macrosync.data.TodayFoodEntry
+import com.omarissa.macrosync.data.UpsertFoodLogRequest
 import com.omarissa.macrosync.health.HealthConnectAvailability
 import com.omarissa.macrosync.health.HealthConnectHelper
 import com.omarissa.macrosync.health.HealthConnectMappers
@@ -48,6 +49,7 @@ data class MainUiState(
     val isRefreshingStatus: Boolean = false,
     val statusError: String? = null,
     val todayEntries: List<TodayFoodEntry> = emptyList(),
+    val isLoadingFoodLog: Boolean = false,
     val selectedDayOffset: Int = 0,
     val selectedDateLabel: String = "Today",
     val deletingEntryId: String? = null,
@@ -67,7 +69,7 @@ data class MainUiState(
     val isManagingSavedMeal: Boolean = false,
     val snackbarMessage: String? = null
 ) {
-    val canStepBackward: Boolean get() = selectedDayOffset > -6
+    val canStepBackward: Boolean get() = if (isSignedIn) selectedDayOffset > -3650 else selectedDayOffset > -6
     val canStepForward: Boolean get() = selectedDayOffset < 0
 }
 
@@ -108,6 +110,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var refreshStatusJob: Job? = null
     private var refreshTodayEntriesJob: Job? = null
+    private var fetchStepDateJob: Job? = null
     private var savedMealsJob: Job? = null
     private var recentEntriesByDate: Map<String, List<TodayFoodEntry>> = emptyMap()
     private var lastAutoSyncAtMs: Long = 0L
@@ -153,11 +156,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (urlChanged && wasSignedIn) {
             refreshStatusJob?.cancel()
             refreshStatusJob = null
+            refreshTodayEntriesJob?.cancel()
+            refreshTodayEntriesJob = null
+            fetchStepDateJob?.cancel()
+            fetchStepDateJob = null
             savedMealsJob?.cancel()
             savedMealsJob = null
+            recentEntriesByDate = emptyMap()
             settingsStore.clearAuth()
             SyncScheduler.cancel(getApplication())
+            val today = LocalDate.now(ZoneId.systemDefault())
             _uiState.update {
+                val clampedOffset = it.selectedDayOffset.coerceIn(-6, 0)
                 it.copy(
                     serverUrl = normalizedUrl,
                     serverUrlError = null,
@@ -170,6 +180,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     status = null,
                     statusError = null,
                     isRefreshingStatus = false,
+                    isLoadingFoodLog = false,
+                    selectedDayOffset = clampedOffset,
+                    selectedDateLabel = HealthConnectMappers.formatDayStepperLabel(clampedOffset, today),
                     lastImportResult = null,
                     savedMeals = emptyList(),
                     isLoadingSavedMeals = false,
@@ -177,6 +190,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     snackbarMessage = "Server URL saved. Please sign in again."
                 )
             }
+            refreshTodayEntries()
             if (oldToken.isNotBlank() && SettingsStore.validateServerUrl(oldServerUrl) == null) {
                 viewModelScope.launch {
                     apiClient.logout(serverUrl = oldServerUrl, token = oldToken)
@@ -349,15 +363,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun signOut() {
         refreshStatusJob?.cancel()
         refreshStatusJob = null
+        refreshTodayEntriesJob?.cancel()
+        refreshTodayEntriesJob = null
+        fetchStepDateJob?.cancel()
+        fetchStepDateJob = null
         savedMealsJob?.cancel()
         savedMealsJob = null
+        recentEntriesByDate = emptyMap()
 
         val oldServerUrl = settingsStore.serverUrl
         val oldToken = settingsStore.deviceSyncToken
 
         settingsStore.clearAuth()
         SyncScheduler.cancel(getApplication())
+        val today = LocalDate.now(ZoneId.systemDefault())
         _uiState.update {
+            val clampedOffset = it.selectedDayOffset.coerceIn(-6, 0)
             it.copy(
                 isSignedIn = false,
                 isSigningIn = false,
@@ -368,6 +389,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 status = null,
                 statusError = null,
                 isRefreshingStatus = false,
+                isLoadingFoodLog = false,
+                selectedDayOffset = clampedOffset,
+                selectedDateLabel = HealthConnectMappers.formatDayStepperLabel(clampedOffset, today),
                 lastImportResult = null,
                 savedMeals = emptyList(),
                 isLoadingSavedMeals = false,
@@ -375,6 +399,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 snackbarMessage = "Signed out"
             )
         }
+        refreshTodayEntries()
 
         if (oldToken.isNotBlank() && SettingsStore.validateServerUrl(oldServerUrl) == null) {
             viewModelScope.launch {
@@ -438,14 +463,71 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun stepFoodLogDate(delta: Int) {
         val zoneId = ZoneId.systemDefault()
         val today = LocalDate.now(zoneId)
+        val signedIn = settingsStore.isSignedIn()
+        val minOffset = if (signedIn) -3650 else -6
+        var targetDateStr = ""
+        var needsFetch = false
+        var offsetChanged = false
         _uiState.update { state ->
-            val newOffset = (state.selectedDayOffset + delta).coerceIn(-6, 0)
+            val newOffset = (state.selectedDayOffset + delta).coerceIn(minOffset, 0)
+            offsetChanged = newOffset != state.selectedDayOffset
             val targetDate = today.plusDays(newOffset.toLong()).toString()
+            targetDateStr = targetDate
+            val isCached = recentEntriesByDate.containsKey(targetDate)
+            needsFetch = signedIn && !isCached
             state.copy(
                 selectedDayOffset = newOffset,
                 selectedDateLabel = HealthConnectMappers.formatDayStepperLabel(newOffset, today),
-                todayEntries = recentEntriesByDate[targetDate].orEmpty()
+                todayEntries = recentEntriesByDate[targetDate].orEmpty(),
+                isLoadingFoodLog = needsFetch
             )
+        }
+        if (offsetChanged) {
+            fetchStepDateJob?.cancel()
+        }
+        if (needsFetch) {
+            val requestServerUrl = settingsStore.serverUrl
+            val requestToken = settingsStore.deviceSyncToken
+            fetchStepDateJob = viewModelScope.launch {
+                try {
+                    val fetched = apiClient.fetchFoodLog(
+                        serverUrl = requestServerUrl,
+                        token = requestToken,
+                        date = targetDateStr,
+                        zoneId = zoneId
+                    )
+                    if (!settingsStore.isSignedIn() ||
+                        settingsStore.serverUrl != requestServerUrl ||
+                        settingsStore.deviceSyncToken != requestToken
+                    ) {
+                        return@launch
+                    }
+                    val entries = fetched[targetDateStr].orEmpty()
+                    recentEntriesByDate = recentEntriesByDate + (targetDateStr to entries)
+                    _uiState.update { state ->
+                        val activeDate = today.plusDays(state.selectedDayOffset.toLong()).toString()
+                        if (activeDate == targetDateStr) {
+                            state.copy(
+                                isLoadingFoodLog = false,
+                                todayEntries = entries
+                            )
+                        } else {
+                            state
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    _uiState.update { state ->
+                        val activeDate = today.plusDays(state.selectedDayOffset.toLong()).toString()
+                        if (activeDate == targetDateStr) {
+                            state.copy(isLoadingFoodLog = false)
+                        } else {
+                            state
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -457,9 +539,89 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun loadTodayEntriesInternal() {
+        val zoneId = ZoneId.systemDefault()
+        val today = LocalDate.now(zoneId)
+        val activeOffset = _uiState.value.selectedDayOffset
+
+        if (settingsStore.isSignedIn()) {
+            val requestServerUrl = settingsStore.serverUrl
+            val requestToken = settingsStore.deviceSyncToken
+            _uiState.update { it.copy(isLoadingFoodLog = true) }
+            try {
+                val queryStart: LocalDate
+                val queryEnd: LocalDate
+                val fetched = if (activeOffset < -6) {
+                    val targetDate = today.plusDays(activeOffset.toLong())
+                    queryStart = targetDate
+                    queryEnd = targetDate
+                    apiClient.fetchFoodLog(
+                        serverUrl = requestServerUrl,
+                        token = requestToken,
+                        date = targetDate.toString(),
+                        zoneId = zoneId
+                    )
+                } else {
+                    queryStart = today.minusDays(6L)
+                    queryEnd = today
+                    apiClient.fetchFoodLog(
+                        serverUrl = requestServerUrl,
+                        token = requestToken,
+                        startDate = queryStart.toString(),
+                        endDate = queryEnd.toString(),
+                        zoneId = zoneId
+                    )
+                }
+                if (!settingsStore.isSignedIn() ||
+                    settingsStore.serverUrl != requestServerUrl ||
+                    settingsStore.deviceSyncToken != requestToken
+                ) {
+                    return
+                }
+                val chunk = buildMap<String, List<TodayFoodEntry>> {
+                    var cursor = queryStart
+                    while (!cursor.isAfter(queryEnd)) {
+                        val key = cursor.toString()
+                        put(key, fetched[key].orEmpty())
+                        cursor = cursor.plusDays(1L)
+                    }
+                    for ((k, v) in fetched) {
+                        put(k, v)
+                    }
+                }
+                recentEntriesByDate = recentEntriesByDate + chunk
+                _uiState.update { state ->
+                    val targetDate = today.plusDays(state.selectedDayOffset.toLong()).toString()
+                    state.copy(
+                        isLoadingFoodLog = false,
+                        selectedDateLabel = HealthConnectMappers.formatDayStepperLabel(state.selectedDayOffset, today),
+                        todayEntries = recentEntriesByDate[targetDate].orEmpty()
+                    )
+                }
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Fall back to local Health Connect read when offline or server unavailable.
+                loadTodayEntriesFromHealthConnect(today = today, zoneId = zoneId, mergeIntoExisting = true)
+                return
+            }
+        }
+
+        loadTodayEntriesFromHealthConnect(today = today, zoneId = zoneId, mergeIntoExisting = false)
+    }
+
+    private suspend fun loadTodayEntriesFromHealthConnect(
+        today: LocalDate,
+        zoneId: ZoneId,
+        mergeIntoExisting: Boolean
+    ) {
         if (healthConnect.getAvailability() != HealthConnectAvailability.AVAILABLE) {
-            recentEntriesByDate = emptyMap()
-            _uiState.update { it.copy(todayEntries = emptyList()) }
+            if (!mergeIntoExisting) {
+                recentEntriesByDate = emptyMap()
+                _uiState.update { it.copy(todayEntries = emptyList(), isLoadingFoodLog = false) }
+            } else {
+                _uiState.update { it.copy(isLoadingFoodLog = false) }
+            }
             return
         }
         val perms = try {
@@ -470,26 +632,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             PermissionSummary(emptySet(), HealthConnectHelper.ALL_PERMISSIONS)
         }
         if (!perms.allCoreGranted) {
-            recentEntriesByDate = emptyMap()
-            _uiState.update { it.copy(todayEntries = emptyList()) }
+            if (!mergeIntoExisting) {
+                recentEntriesByDate = emptyMap()
+                _uiState.update { it.copy(todayEntries = emptyList(), isLoadingFoodLog = false) }
+            } else {
+                _uiState.update { it.copy(isLoadingFoodLog = false) }
+            }
             return
         }
         try {
             val now = Instant.now()
-            val zoneId = ZoneId.systemDefault()
-            val today = LocalDate.now(zoneId)
             val records = healthConnect.readRecentNutrition(
                 days = 7L,
                 now = now,
                 zoneId = zoneId
             )
-            recentEntriesByDate = HealthConnectMappers.nutritionRecordsToEntriesByDate(
+            val hcEntries = HealthConnectMappers.nutritionRecordsToEntriesByDate(
                 records = records,
                 zoneId = zoneId
             )
+            recentEntriesByDate = if (mergeIntoExisting) {
+                val merged = recentEntriesByDate.toMutableMap()
+                val start = today.minusDays(6L)
+                var cursor = start
+                while (!cursor.isAfter(today)) {
+                    val key = cursor.toString()
+                    merged[key] = hcEntries[key].orEmpty()
+                    cursor = cursor.plusDays(1L)
+                }
+                merged
+            } else {
+                hcEntries
+            }
             _uiState.update { state ->
                 val targetDate = today.plusDays(state.selectedDayOffset.toLong()).toString()
                 state.copy(
+                    isLoadingFoodLog = false,
                     selectedDateLabel = HealthConnectMappers.formatDayStepperLabel(state.selectedDayOffset, today),
                     todayEntries = recentEntriesByDate[targetDate].orEmpty()
                 )
@@ -497,7 +675,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            // Keep existing entries if a transient read error occurs
+            _uiState.update { it.copy(isLoadingFoodLog = false) }
         }
     }
 
@@ -548,6 +726,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun editFoodEntry(
         entry: TodayFoodEntry,
         name: String,
+        brand: String?,
+        servingLabel: String?,
+        weightGrams: Double?,
         calories: Double,
         proteinGrams: Double,
         carbsGrams: Double,
@@ -558,47 +739,98 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.editingEntryId != null || _uiState.value.deletingEntryId != null) return
 
         val trimmedName = name.trim().ifEmpty { entry.name }
+        val cleanBrand = brand?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanServing = servingLabel?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanWeight = weightGrams?.takeIf { it.isFinite() && it > 0.0 }
         _uiState.update { it.copy(editingEntryId = entry.hcRecordId) }
         viewModelScope.launch {
             var inserted = false
             try {
+                val zoneId = ZoneId.systemDefault()
                 val startInstant = Instant.ofEpochMilli(entry.startTimeEpochMs)
                 val endInstant = Instant.ofEpochMilli(entry.endTimeEpochMs)
                     .takeIf { it.isAfter(startInstant) }
                     ?: startInstant.plusSeconds(60)
+                val safeCalories = calories.coerceAtLeast(0.0)
+                val safeProtein = proteinGrams.coerceAtLeast(0.0)
+                val safeCarbs = carbsGrams.coerceAtLeast(0.0)
+                val safeFat = fatGrams.coerceAtLeast(0.0)
+                val safeFiber = fiberGrams.coerceAtLeast(0.0)
                 val updatedRecord = HealthConnectMappers.pendingNutritionToRecord(
                     payload = PendingNutritionPayload(
                         name = trimmedName,
+                        brand = cleanBrand,
+                        servingLabel = cleanServing,
+                        weightGrams = cleanWeight,
                         mealType = entry.mealType,
-                        calories = calories.coerceAtLeast(0.0),
-                        proteinGrams = proteinGrams.coerceAtLeast(0.0),
-                        carbsGrams = carbsGrams.coerceAtLeast(0.0),
-                        fatGrams = fatGrams.coerceAtLeast(0.0),
-                        fiberGrams = fiberGrams.coerceAtLeast(0.0),
+                        calories = safeCalories,
+                        proteinGrams = safeProtein,
+                        carbsGrams = safeCarbs,
+                        fatGrams = safeFat,
+                        fiberGrams = safeFiber,
                         sodiumMg = entry.sodiumMg,
                         saturatedFatGrams = entry.saturatedFatGrams,
                         sugarGrams = entry.sugarGrams,
                         startTime = startInstant.toString(),
                         endTime = endInstant.toString()
                     ),
-                    zoneId = ZoneId.systemDefault(),
+                    zoneId = zoneId,
                     now = startInstant
                 )
-                healthConnect.insertNutrition(updatedRecord)
+                val newId = healthConnect.insertNutrition(updatedRecord)
                 inserted = true
                 healthConnect.deleteNutrition(entry.hcRecordId)
+                var upsertedToD1 = false
+                if (settingsStore.isSignedIn() && !newId.isNullOrBlank()) {
+                    try {
+                        apiClient.upsertFoodLogEntry(
+                            serverUrl = settingsStore.serverUrl,
+                            token = settingsStore.deviceSyncToken,
+                            requestPayload = UpsertFoodLogRequest(
+                                hcRecordId = newId,
+                                replacedHcRecordId = entry.hcRecordId,
+                                date = HealthConnectMappers.formatLocalDate(startInstant, zoneId),
+                                startTime = startInstant.toString(),
+                                endTime = endInstant.toString(),
+                                name = trimmedName,
+                                brand = cleanBrand,
+                                servingLabel = cleanServing,
+                                weightGrams = cleanWeight,
+                                mealType = entry.mealType,
+                                calories = safeCalories,
+                                proteinGrams = safeProtein,
+                                carbsGrams = safeCarbs,
+                                fatGrams = safeFat,
+                                fiberGrams = safeFiber,
+                                sodiumMg = entry.sodiumMg,
+                                saturatedFatGrams = entry.saturatedFatGrams,
+                                sugarGrams = entry.sugarGrams,
+                                sourceApp = TodayFoodEntry.MACROSYNC_PACKAGE
+                            )
+                        )
+                        upsertedToD1 = true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Fall back to regular sync below if direct upsert fails.
+                    }
+                }
                 loadTodayEntriesInternal()
                 if (settingsStore.isSignedIn()) {
-                    val syncResult = syncManager.runSync(isBackground = false)
-                    _uiState.update {
-                        it.copy(
-                            lastSyncAt = settingsStore.lastSyncAt,
-                            lastSyncStatus = settingsStore.lastSyncStatus,
-                            lastSyncError = settingsStore.lastSyncError
-                        )
-                    }
-                    if (syncResult.ok) {
+                    if (upsertedToD1) {
                         refreshStatus()
+                    } else {
+                        val syncResult = syncManager.runSync(isBackground = false)
+                        _uiState.update {
+                            it.copy(
+                                lastSyncAt = settingsStore.lastSyncAt,
+                                lastSyncStatus = settingsStore.lastSyncStatus,
+                                lastSyncError = settingsStore.lastSyncError
+                            )
+                        }
+                        if (syncResult.ok) {
+                            refreshStatus()
+                        }
                     }
                 }
                 _uiState.update {
@@ -836,6 +1068,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun upsertSavedMeal(
         id: String?,
         name: String,
+        brand: String? = null,
         servingLabel: String?,
         servingWeightGrams: Double?,
         calories: Double,
@@ -859,6 +1092,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     mealRequest = com.omarissa.macrosync.data.UpsertSavedMealRequest(
                         id = id,
                         name = name.trim(),
+                        brand = brand?.trim()?.takeIf { it.isNotEmpty() },
                         servingLabel = servingLabel?.trim()?.takeIf { it.isNotEmpty() },
                         servingWeightGrams = servingWeightGrams?.takeIf { it.isFinite() && it > 0.0 },
                         calories = calories.coerceAtLeast(0.0),
@@ -938,16 +1172,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             multiplier.coerceAtLeast(0.01)
         }
-        val displayName = when {
-            useWeight -> {
-                val gramsLabel = if (weightGrams!! % 1.0 == 0.0) {
-                    "${weightGrams.toInt()}g"
-                } else {
-                    String.format(java.util.Locale.US, "%.1fg", weightGrams)
-                }
-                "${meal.name} ($gramsLabel)"
-            }
-            kotlin.math.abs(safeMultiplier - 1.0) < 0.005 -> meal.name
+        val loggedWeightGrams = when {
+            useWeight -> weightGrams
+            servingWeight != null -> servingWeight * safeMultiplier
+            else -> null
+        }
+        val baseServing = meal.servingLabel?.trim()?.takeIf { it.isNotEmpty() }
+        val loggedServingLabel = when {
+            useWeight -> null
+            kotlin.math.abs(safeMultiplier - 1.0) < 0.005 -> baseServing
             else -> {
                 val roundedInt = kotlin.math.round(safeMultiplier)
                 val multText = if (kotlin.math.abs(safeMultiplier - roundedInt) < 0.005) {
@@ -957,12 +1190,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         .trimEnd('0')
                         .trimEnd('.')
                 }
-                "${meal.name} (${multText}x)"
+                if (baseServing != null) {
+                    val unitText = baseServing.removePrefix("1 ").trim().ifEmpty { baseServing }
+                    "${multText}x $unitText"
+                } else {
+                    "${multText}x serving"
+                }
             }
         }
         logNutritionDirectly(
             payload = PendingNutritionPayload(
-                name = displayName,
+                name = meal.name,
+                brand = meal.brand?.trim()?.takeIf { it.isNotEmpty() },
+                servingLabel = loggedServingLabel,
+                weightGrams = loggedWeightGrams?.takeIf { it.isFinite() && it > 0.0 },
                 mealType = inferMealTypeForNow(),
                 calories = meal.calories * safeMultiplier,
                 proteinGrams = meal.proteinGrams * safeMultiplier,
@@ -973,13 +1214,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 saturatedFatGrams = meal.saturatedFatGrams?.times(safeMultiplier),
                 sugarGrams = meal.sugarGrams?.times(safeMultiplier)
             ),
-            displayName = displayName,
+            displayName = meal.name,
             onLogged = onLogged
         )
     }
 
     fun logQuickCustomMeal(
         name: String,
+        brand: String? = null,
+        servingLabel: String? = null,
         calories: Double,
         proteinGrams: Double,
         carbsGrams: Double,
@@ -989,20 +1232,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onLogged: () -> Unit = {}
     ) {
         val baseName = name.trim().ifEmpty { "Quick Meal" }
+        val cleanBrand = brand?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanServing = servingLabel?.trim()?.takeIf { it.isNotEmpty() }
         val validWeight = weightGrams?.takeIf { it.isFinite() && it > 0.0 }
-        val trimmedName = if (validWeight != null) {
-            val gLabel = if (validWeight % 1.0 == 0.0) {
-                "${validWeight.toInt()}g"
-            } else {
-                String.format(java.util.Locale.US, "%.1fg", validWeight)
-            }
-            if (baseName.contains(gLabel, ignoreCase = true)) baseName else "$baseName ($gLabel)"
-        } else {
-            baseName
-        }
         logNutritionDirectly(
             payload = PendingNutritionPayload(
-                name = trimmedName,
+                name = baseName,
+                brand = cleanBrand,
+                servingLabel = cleanServing,
+                weightGrams = validWeight,
                 mealType = inferMealTypeForNow(),
                 calories = calories.coerceAtLeast(0.0),
                 proteinGrams = proteinGrams.coerceAtLeast(0.0),
@@ -1010,7 +1248,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 fatGrams = fatGrams.coerceAtLeast(0.0),
                 fiberGrams = fiberGrams.coerceAtLeast(0.0)
             ),
-            displayName = trimmedName,
+            displayName = baseName,
             onLogged = onLogged
         )
     }
@@ -1019,6 +1257,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         logNutritionDirectly(
             payload = PendingNutritionPayload(
                 name = entry.name,
+                brand = entry.brand,
+                servingLabel = entry.servingLabel,
+                weightGrams = entry.weightGrams,
                 mealType = inferMealTypeForNow(),
                 calories = entry.calories.coerceAtLeast(0.0),
                 proteinGrams = entry.proteinGrams.coerceAtLeast(0.0),
@@ -1062,19 +1303,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     zoneId = zoneId,
                     now = recordInstant
                 )
-                healthConnect.insertNutrition(record)
+                val insertedId = healthConnect.insertNutrition(record)
+                var upsertedToD1 = false
+                if (settingsStore.isSignedIn() && !insertedId.isNullOrBlank()) {
+                    try {
+                        apiClient.upsertFoodLogEntry(
+                            serverUrl = settingsStore.serverUrl,
+                            token = settingsStore.deviceSyncToken,
+                            requestPayload = UpsertFoodLogRequest(
+                                hcRecordId = insertedId,
+                                date = HealthConnectMappers.formatLocalDate(record.startTime, zoneId),
+                                startTime = record.startTime.toString(),
+                                endTime = record.endTime.toString(),
+                                name = payload.name?.trim()?.takeIf { it.isNotEmpty() } ?: displayName,
+                                brand = payload.brand?.trim()?.takeIf { it.isNotEmpty() },
+                                servingLabel = payload.servingLabel?.trim()?.takeIf { it.isNotEmpty() },
+                                weightGrams = payload.weightGrams?.takeIf { it.isFinite() && it > 0.0 },
+                                mealType = payload.mealType,
+                                calories = payload.calories.coerceAtLeast(0.0),
+                                proteinGrams = payload.proteinGrams.coerceAtLeast(0.0),
+                                carbsGrams = payload.carbsGrams.coerceAtLeast(0.0),
+                                fatGrams = payload.fatGrams.coerceAtLeast(0.0),
+                                fiberGrams = payload.fiberGrams.coerceAtLeast(0.0),
+                                sodiumMg = payload.sodiumMg,
+                                saturatedFatGrams = payload.saturatedFatGrams,
+                                sugarGrams = payload.sugarGrams,
+                                sourceApp = TodayFoodEntry.MACROSYNC_PACKAGE
+                            )
+                        )
+                        upsertedToD1 = true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Fall back to regular sync below if direct upsert fails.
+                    }
+                }
                 loadTodayEntriesInternal()
                 if (settingsStore.isSignedIn()) {
-                    val syncResult = syncManager.runSync(isBackground = false)
-                    _uiState.update {
-                        it.copy(
-                            lastSyncAt = settingsStore.lastSyncAt,
-                            lastSyncStatus = settingsStore.lastSyncStatus,
-                            lastSyncError = settingsStore.lastSyncError
-                        )
-                    }
-                    if (syncResult.ok) {
+                    if (upsertedToD1) {
                         refreshStatus(autoSyncIfPending = false)
+                    } else {
+                        val syncResult = syncManager.runSync(isBackground = false)
+                        _uiState.update {
+                            it.copy(
+                                lastSyncAt = settingsStore.lastSyncAt,
+                                lastSyncStatus = settingsStore.lastSyncStatus,
+                                lastSyncError = settingsStore.lastSyncError
+                            )
+                        }
+                        if (syncResult.ok) {
+                            refreshStatus(autoSyncIfPending = false)
+                        }
                     }
                 }
                 _uiState.update {

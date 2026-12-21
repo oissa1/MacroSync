@@ -2,6 +2,7 @@ package com.omarissa.macrosync
 
 import com.omarissa.macrosync.data.ApiClient
 import com.omarissa.macrosync.data.AppJson
+import com.omarissa.macrosync.data.ExplicitNullsJson
 import com.omarissa.macrosync.data.FlexibleParsers
 import com.omarissa.macrosync.data.HealthConnectSyncRequest
 import com.omarissa.macrosync.data.HealthConnectSyncResponse
@@ -10,7 +11,11 @@ import com.omarissa.macrosync.data.NutritionItemDto
 import com.omarissa.macrosync.data.SettingsStore
 import com.omarissa.macrosync.data.SyncAckItemDto
 import com.omarissa.macrosync.data.SyncAckRequest
+import com.omarissa.macrosync.data.TodayFoodEntry
+import com.omarissa.macrosync.data.UpsertFoodLogRequest
+import com.omarissa.macrosync.data.UpsertSavedMealRequest
 import com.omarissa.macrosync.data.WeightItemDto
+import java.time.ZoneId
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -684,5 +689,240 @@ class SyncModelsTest {
         assertEquals("No new MacroFactor rows found in export", result.formatSnackbarMessage())
         assertEquals("No importable rows found", result.formatBannerSummary())
         assertTrue(result.summaryRows().isEmpty())
+    }
+
+    @Test
+    fun parseFoodLogEntries_parsesUtcPendingAndMacroFactorXlsxEntries() {
+        val laZone = ZoneId.of("America/Los_Angeles")
+        val raw = """
+            {
+              "ok": true,
+              "startDate": "2026-12-19",
+              "endDate": "2026-12-20",
+              "timezone": "America/Los_Angeles",
+              "entries": [
+                {
+                  "id": "hc-lunch-1",
+                  "date": "2026-12-20",
+                  "startTime": "2026-12-20T22:29:00Z",
+                  "endTime": "2026-12-20T22:30:00Z",
+                  "name": "Double-Double, Mustard Fried",
+                  "brand": "In-N-Out",
+                  "servingLabel": "1 burger",
+                  "weightGrams": 280,
+                  "mealType": "lunch",
+                  "calories": 543,
+                  "proteinGrams": 34,
+                  "carbsGrams": 41,
+                  "fatGrams": 27,
+                  "fiberGrams": 2,
+                  "sodiumMg": 1440,
+                  "saturatedFatGrams": 11,
+                  "sugarGrams": 7,
+                  "sourceApp": "com.omarissa.macrosync",
+                  "isPending": false
+                },
+                {
+                  "id": "pw-dinner-1",
+                  "date": "2026-12-20",
+                  "startTime": "2026-12-20T18:00:00Z",
+                  "endTime": null,
+                  "name": "Greek Yogurt",
+                  "brand": "Fage",
+                  "servingLabel": "1 cup",
+                  "weightGrams": 227,
+                  "mealType": "breakfast",
+                  "calories": 150,
+                  "proteinGrams": 23,
+                  "carbsGrams": 7,
+                  "fatGrams": 4,
+                  "fiberGrams": 0,
+                  "sourceApp": "gemini-pending",
+                  "isPending": true
+                },
+                {
+                  "id": "mf-xlsx-entry-1",
+                  "date": "2026-12-19",
+                  "startTime": "2026-12-19T14:35:00Z",
+                  "endTime": "2026-12-19T14:36:00Z",
+                  "name": "Protein Bar",
+                  "brand": "Kirkland",
+                  "servingLabel": "1 bar",
+                  "weightGrams": 60,
+                  "mealType": "snack",
+                  "calories": 190,
+                  "proteinGrams": 21,
+                  "carbsGrams": 22,
+                  "fatGrams": 7,
+                  "fiberGrams": 10,
+                  "sourceApp": "macrofactor-xlsx",
+                  "isPending": false
+                },
+                {
+                  "id": "mf-xlsx-daily-2026-12-19",
+                  "date": "2026-12-19",
+                  "startTime": "2026-12-19T00:00:00Z",
+                  "endTime": "2026-12-19T00:01:00Z",
+                  "name": "MacroFactor Daily Summary",
+                  "mealType": "unknown",
+                  "calories": 2100,
+                  "proteinGrams": 165,
+                  "carbsGrams": 200,
+                  "fatGrams": 70,
+                  "fiberGrams": 32,
+                  "sourceApp": "macrofactor-xlsx",
+                  "isPending": false
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val byDate = FlexibleParsers.parseFoodLogEntries(raw, zoneId = laZone)
+        assertEquals(2, byDate.size)
+
+        val dec20 = byDate["2026-12-20"]!!
+        assertEquals(2, dec20.size)
+        // Sorted chronologically: 18:00Z (10:00 AM PST) before 22:29Z (2:29 PM PST)
+        val pending = dec20[0]
+        assertEquals("pw-dinner-1", pending.hcRecordId)
+        assertEquals("10:00 AM", pending.timeLabel)
+        assertEquals("Fage", pending.brand)
+        assertEquals("1 cup", pending.servingLabel)
+        assertEquals(227.0, pending.weightGrams!!, 0.001)
+        assertTrue(pending.isPending)
+        assertFalse(pending.canDelete)
+
+        val burger = dec20[1]
+        assertEquals("hc-lunch-1", burger.hcRecordId)
+        assertEquals("2:29 PM", burger.timeLabel)
+        assertEquals("In-N-Out", burger.brand)
+        assertEquals("1 burger", burger.servingLabel)
+        assertEquals(280.0, burger.weightGrams!!, 0.001)
+        assertEquals(1440.0, burger.sodiumMg!!, 0.001)
+        assertEquals(11.0, burger.saturatedFatGrams!!, 0.001)
+        assertEquals(7.0, burger.sugarGrams!!, 0.001)
+        assertFalse(burger.isPending)
+        assertTrue(burger.canDelete)
+
+        val dec19 = byDate["2026-12-19"]!!
+        assertEquals(2, dec19.size)
+        val dailyTotal = dec19[0]
+        assertEquals("Daily Total", dailyTotal.timeLabel)
+        assertFalse(dailyTotal.canDelete)
+
+        // macrofactor-xlsx wall-clock time must NOT shift from UTC -> PST (stays 2:35 PM, not 6:35 AM)
+        val xlsxEntry = dec19[1]
+        assertEquals("2:35 PM", xlsxEntry.timeLabel)
+        assertEquals("Kirkland", xlsxEntry.brand)
+        assertFalse(xlsxEntry.canDelete)
+    }
+
+    @Test
+    fun formatPortionLabel_handlesAllCombinationsAndDeduplicatesGrams() {
+        fun entryWith(serving: String?, weight: Double?) = TodayFoodEntry(
+            hcRecordId = "id-1",
+            name = "Test",
+            servingLabel = serving,
+            weightGrams = weight,
+            mealType = "lunch",
+            timeLabel = "12:00 PM",
+            startTimeEpochMs = 1L,
+            calories = 100.0,
+            proteinGrams = 10.0,
+            carbsGrams = 10.0,
+            fatGrams = 2.0,
+            sourceApp = TodayFoodEntry.MACROSYNC_PACKAGE
+        )
+
+        assertEquals("1 burger (280g)", entryWith("1 burger", 280.0).formatPortionLabel())
+        assertEquals("1 burger (280g)", entryWith("1 burger (280g)", 280.0).formatPortionLabel())
+        assertEquals("280 g", entryWith("280 g", 280.0).formatPortionLabel())
+        assertEquals("10g pack (280g)", entryWith("10g pack", 280.0).formatPortionLabel())
+        assertEquals("280g", entryWith(null, 280.0).formatPortionLabel())
+        assertEquals("15.5g", entryWith(null, 15.5).formatPortionLabel())
+        assertEquals("1 bowl", entryWith("1 bowl", null).formatPortionLabel())
+        assertNull(entryWith(null, null).formatPortionLabel())
+        assertNull(entryWith("   ", 0.0).formatPortionLabel())
+    }
+
+    @Test
+    fun parseSavedMeals_parsesBrandField() {
+        val raw = """
+            {
+              "ok": true,
+              "meals": [
+                {
+                  "id": "sm-brand-1",
+                  "name": "Double-Double",
+                  "brand": "In-N-Out",
+                  "servingLabel": "1 burger",
+                  "servingWeightGrams": 280,
+                  "calories": 543,
+                  "proteinGrams": 34,
+                  "carbsGrams": 41,
+                  "fatGrams": 27,
+                  "fiberGrams": 2
+                },
+                {
+                  "id": "sm-brand-2",
+                  "name": "Homemade Oats",
+                  "brand": "   ",
+                  "calories": 350,
+                  "proteinGrams": 20,
+                  "carbsGrams": 50,
+                  "fatGrams": 6
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val meals = FlexibleParsers.parseSavedMeals(raw)
+        assertEquals(2, meals.size)
+        assertEquals("In-N-Out", meals[0].brand)
+        assertNull(meals[1].brand)
+    }
+
+    @Test
+    fun explicitNullsJson_includesNullsWhenClearingStructuredFields() {
+        val foodRequest = UpsertFoodLogRequest(
+            hcRecordId = "hc-new-1",
+            replacedHcRecordId = "hc-old-1",
+            date = "2026-12-20",
+            startTime = "2026-12-20T22:29:00Z",
+            endTime = "2026-12-20T22:30:00Z",
+            name = "Double-Double",
+            brand = null,
+            servingLabel = null,
+            weightGrams = null,
+            mealType = "lunch",
+            calories = 543.0,
+            proteinGrams = 34.0,
+            carbsGrams = 41.0,
+            fatGrams = 27.0,
+            fiberGrams = 2.0
+        )
+        val foodJson = ExplicitNullsJson.encodeToString(UpsertFoodLogRequest.serializer(), foodRequest)
+        assertTrue(foodJson.contains("\"brand\":null"))
+        assertTrue(foodJson.contains("\"servingLabel\":null"))
+        assertTrue(foodJson.contains("\"weightGrams\":null"))
+
+        val appJsonFood = AppJson.encodeToString(UpsertFoodLogRequest.serializer(), foodRequest)
+        assertFalse(appJsonFood.contains("\"brand\""))
+
+        val mealRequest = UpsertSavedMealRequest(
+            id = "sm-1",
+            name = "Double-Double",
+            brand = null,
+            servingLabel = "1 burger",
+            servingWeightGrams = null,
+            calories = 543.0,
+            proteinGrams = 34.0,
+            carbsGrams = 41.0,
+            fatGrams = 27.0,
+            fiberGrams = 2.0
+        )
+        val mealJson = ExplicitNullsJson.encodeToString(UpsertSavedMealRequest.serializer(), mealRequest)
+        assertTrue(mealJson.contains("\"brand\":null"))
+        assertTrue(mealJson.contains("\"servingWeightGrams\":null"))
     }
 }

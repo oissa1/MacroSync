@@ -186,7 +186,9 @@ export const MCP_TOOLS: McpToolDefinition[] = [
       additionalProperties: false,
       required: ["name", "calories", "proteinGrams", "carbsGrams", "fatGrams"],
       properties: {
-        name: { type: "string", minLength: 1, maxLength: 200, description: "Name of the food or meal." },
+        name: { type: "string", minLength: 1, maxLength: 200, description: "Name of the food or meal (without stuffing brand or portion weight)." },
+        brand: { type: "string", maxLength: 120, description: "Optional restaurant or brand name (e.g. 'In-N-Out', 'Kirkland')." },
+        servingLabel: { type: "string", maxLength: 120, description: "Optional portion description (e.g. '1 burger', '2 cookies', '70% order')." },
         calories: { type: "number", minimum: 0, maximum: 20000, description: "Calories (kcal)." },
         proteinGrams: { type: "number", minimum: 0, maximum: 2000, description: "Protein in grams." },
         carbsGrams: { type: "number", minimum: 0, maximum: 5000, description: "Carbohydrates in grams." },
@@ -248,6 +250,8 @@ export const MCP_TOOLS: McpToolDefinition[] = [
             "The food entry ID from get_food_log, get_today_summary, or log_food (pending write ID or synced Health Connect record ID).",
         },
         name: { type: "string", minLength: 1, maxLength: 200, description: "Updated name of the food or meal." },
+        brand: { type: "string", maxLength: 120, description: "Updated restaurant or brand name (pass empty string to clear)." },
+        servingLabel: { type: "string", maxLength: 120, description: "Updated portion description (pass empty string to clear)." },
         calories: { type: "number", minimum: 0, maximum: 20000, description: "Updated calories (kcal)." },
         proteinGrams: { type: "number", minimum: 0, maximum: 2000, description: "Updated protein in grams." },
         carbsGrams: { type: "number", minimum: 0, maximum: 5000, description: "Updated carbohydrates in grams." },
@@ -312,7 +316,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: "get_saved_meals",
     title: "Get Saved Meals",
     description:
-      "Lists the user's saved meals, recipes, and custom foods sorted by most recently updated, optionally filtered by a case-insensitive substring query on name or notes.",
+      "Lists the user's saved meals, recipes, and custom foods sorted by most recently updated, optionally filtered by a case-insensitive substring query on name, brand, or notes.",
     scope: "macros:read",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
@@ -322,7 +326,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         query: {
           type: "string",
           maxLength: 200,
-          description: "Optional case-insensitive substring filter matched against meal name or notes.",
+          description: "Optional case-insensitive substring filter matched against meal name, brand, or notes.",
         },
       },
     },
@@ -341,6 +345,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
       properties: {
         id: { type: "string", minLength: 1, maxLength: 200, description: "Optional ID to update an existing saved meal." },
         name: { type: "string", minLength: 1, maxLength: 200, description: "Name of the saved meal." },
+        brand: { type: "string", maxLength: 120, description: "Optional restaurant or brand name (pass empty string to clear)." },
         servingLabel: { type: "string", maxLength: 120, description: "Optional serving description (e.g. '1 bowl', '1 serving')." },
         servingWeightGrams: { type: "number", exclusiveMinimum: 0, maximum: 10000, description: "Optional weight in grams for 1 serving (enables weight-based scaling in log_saved_meal)." },
         calories: { type: "number", minimum: 0, maximum: 20000, description: "Calories (kcal) per serving." },
@@ -427,7 +432,12 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         query: {
           type: "string",
           maxLength: 200,
-          description: "Optional case-insensitive substring filter on food name. Omit to rank across all foods.",
+          description: "Optional case-insensitive substring filter on food name or brand. Omit to rank across all foods.",
+        },
+        brand: {
+          type: "string",
+          maxLength: 120,
+          description: "Optional case-insensitive substring filter on brand name.",
         },
         startDate: {
           type: "string",
@@ -656,8 +666,6 @@ async function findRecentDuplicatePendingNutrition(
   return null;
 }
 
-const TRAILING_WEIGHT_SUFFIX_REGEX = /\(\d+(?:\.\d+)?\s*g\)\s*$/i;
-
 async function mergeDuplicatePendingPayload(
   db: D1Database,
   userId: string,
@@ -667,14 +675,18 @@ async function mergeDuplicatePendingPayload(
   const merged: PendingNutritionPayload = { ...dup.payload };
   let changed = false;
 
+  if (!merged.brand && incoming.brand) {
+    merged.brand = incoming.brand;
+    changed = true;
+  }
+
+  if (!merged.servingLabel && incoming.servingLabel) {
+    merged.servingLabel = incoming.servingLabel;
+    changed = true;
+  }
+
   if (merged.weightGrams === undefined && incoming.weightGrams !== undefined) {
     merged.weightGrams = incoming.weightGrams;
-    if (!TRAILING_WEIGHT_SUFFIX_REGEX.test(merged.name)) {
-      const wLabel = Number.isInteger(merged.weightGrams)
-        ? `${merged.weightGrams}g`
-        : `${round1(merged.weightGrams)}g`;
-      merged.name = `${merged.name} (${wLabel})`;
-    }
     changed = true;
   }
 
@@ -782,6 +794,8 @@ async function buildDaySummary(
     meals.push({
       id: m.id,
       name: m.name,
+      ...(m.brand ? { brand: m.brand } : {}),
+      ...(m.serving_label ? { servingLabel: m.serving_label } : {}),
       mealType: m.meal_type,
       startTime: m.start_time,
       calories: round1(m.calories),
@@ -809,6 +823,8 @@ async function buildDaySummary(
     meals.push({
       id: p.id,
       name: p.payload.name,
+      ...(p.payload.brand ? { brand: p.payload.brand } : {}),
+      ...(p.payload.servingLabel ? { servingLabel: p.payload.servingLabel } : {}),
       mealType: p.payload.mealType ?? null,
       startTime: p.payload.startTime,
       calories: round1(p.payload.calories),
@@ -945,6 +961,8 @@ export async function dispatchTool(
         syncedEntries: syncedEntries.map((m) => ({
           id: m.id,
           name: m.name,
+          ...(m.brand ? { brand: m.brand } : {}),
+          ...(m.serving_label ? { servingLabel: m.serving_label } : {}),
           mealType: m.meal_type,
           startTime: m.start_time,
           endTime: m.end_time,
@@ -967,11 +985,16 @@ export async function dispatchTool(
             : {}),
           sourceApp: m.source_app,
         })),
-        pendingEntries: pending.map((p) => ({
-          id: p.id,
-          createdAt: p.createdAt,
-          ...p.payload,
-        })),
+        pendingEntries: pending.map((p) => {
+          const { brand, servingLabel, ...rest } = p.payload;
+          return {
+            id: p.id,
+            createdAt: p.createdAt,
+            ...rest,
+            ...(brand ? { brand } : {}),
+            ...(servingLabel ? { servingLabel } : {}),
+          };
+        }),
       };
     }
 
@@ -1294,8 +1317,18 @@ export async function dispatchTool(
         typeof args.time === "string" ? args.time : undefined,
         timezone,
       );
+      const brandArg =
+        typeof args.brand === "string" && args.brand.trim()
+          ? args.brand.trim().slice(0, 120)
+          : undefined;
+      const servingLabelArg =
+        typeof args.servingLabel === "string" && args.servingLabel.trim()
+          ? args.servingLabel.trim().slice(0, 120)
+          : undefined;
       const payload: PendingNutritionPayload = {
         name: String(args.name).trim(),
+        ...(brandArg ? { brand: brandArg } : {}),
+        ...(servingLabelArg ? { servingLabel: servingLabelArg } : {}),
         calories: Number(args.calories),
         proteinGrams: Number(args.proteinGrams),
         carbsGrams: Number(args.carbsGrams),
@@ -1461,6 +1494,8 @@ export async function dispatchTool(
       }
       const hasUpdateField =
         args.name !== undefined ||
+        args.brand !== undefined ||
+        args.servingLabel !== undefined ||
         args.calories !== undefined ||
         args.proteinGrams !== undefined ||
         args.carbsGrams !== undefined ||
@@ -1473,7 +1508,7 @@ export async function dispatchTool(
         args.mealType !== undefined;
       if (!hasUpdateField) {
         throw new ToolValidationError(
-          "Provide at least one field to update (name, calories, proteinGrams, carbsGrams, fatGrams, fiberGrams, weightGrams, sodiumMg, saturatedFatGrams, sugarGrams, or mealType).",
+          "Provide at least one field to update (name, brand, servingLabel, calories, proteinGrams, carbsGrams, fatGrams, fiberGrams, weightGrams, sodiumMg, saturatedFatGrams, sugarGrams, or mealType).",
         );
       }
       if (args.name !== undefined && !String(args.name).trim()) {
@@ -1516,6 +1551,22 @@ export async function dispatchTool(
           ...(args.sugarGrams !== undefined ? { sugarGrams: Number(args.sugarGrams) } : {}),
           ...(args.mealType !== undefined ? { mealType: String(args.mealType) } : {}),
         };
+        if (args.brand !== undefined) {
+          const trimmedBrand = String(args.brand).trim().slice(0, 120);
+          if (trimmedBrand) {
+            updatedPayload.brand = trimmedBrand;
+          } else {
+            delete updatedPayload.brand;
+          }
+        }
+        if (args.servingLabel !== undefined) {
+          const trimmedLabel = String(args.servingLabel).trim().slice(0, 120);
+          if (trimmedLabel) {
+            updatedPayload.servingLabel = trimmedLabel;
+          } else {
+            delete updatedPayload.servingLabel;
+          }
+        }
 
         await env.DB.prepare(
           `UPDATE pending_writes
@@ -1562,6 +1613,14 @@ export async function dispatchTool(
       }
 
       const name = args.name !== undefined ? String(args.name).trim() : row.name;
+      const brand =
+        args.brand !== undefined
+          ? (String(args.brand).trim().slice(0, 120) || null)
+          : (row.brand ?? null);
+      const servingLabel =
+        args.servingLabel !== undefined
+          ? (String(args.servingLabel).trim().slice(0, 120) || null)
+          : (row.serving_label ?? null);
       const calories = args.calories !== undefined ? Number(args.calories) : row.calories;
       const proteinGrams = args.proteinGrams !== undefined ? Number(args.proteinGrams) : row.protein_g;
       const carbsGrams = args.carbsGrams !== undefined ? Number(args.carbsGrams) : row.carbs_g;
@@ -1585,6 +1644,8 @@ export async function dispatchTool(
         startTime: row.start_time,
         ...(row.end_time ? { endTime: row.end_time } : {}),
         name,
+        ...(brand !== null || args.brand !== undefined ? { brand } : {}),
+        ...(servingLabel !== null || args.servingLabel !== undefined ? { servingLabel } : {}),
         ...(mealType ? { mealType } : {}),
         calories,
         proteinGrams,
@@ -1601,10 +1662,12 @@ export async function dispatchTool(
       await env.DB.batch([
         env.DB.prepare(
           `UPDATE nutrition_entries
-           SET name = ?, meal_type = ?, calories = ?, protein_g = ?, carbs_g = ?, fat_g = ?, fiber_g = ?, weight_g = ?, sodium_mg = ?, saturated_fat_g = ?, sugar_g = ?, updated_at = ?
+           SET name = ?, brand = ?, serving_label = ?, meal_type = ?, calories = ?, protein_g = ?, carbs_g = ?, fat_g = ?, fiber_g = ?, weight_g = ?, sodium_mg = ?, saturated_fat_g = ?, sugar_g = ?, updated_at = ?
            WHERE user_id = ? AND id = ?`,
         ).bind(
           name,
+          brand,
+          servingLabel,
           mealType ?? null,
           calories,
           proteinGrams,
@@ -1845,6 +1908,7 @@ export async function dispatchTool(
         rows = rows.filter(
           (r) =>
             r.name.toLowerCase().includes(rawQuery) ||
+            (r.brand !== null && r.brand.toLowerCase().includes(rawQuery)) ||
             (r.notes !== null && r.notes.toLowerCase().includes(rawQuery)),
         );
       }
@@ -1888,6 +1952,10 @@ export async function dispatchTool(
         }
       }
 
+      const brand =
+        typeof args.brand === "string" && args.brand.trim()
+          ? args.brand.trim().slice(0, 120)
+          : null;
       const servingLabel =
         typeof args.servingLabel === "string" && args.servingLabel.trim()
           ? args.servingLabel.trim()
@@ -1908,10 +1976,11 @@ export async function dispatchTool(
 
       await env.DB.prepare(
         `INSERT INTO saved_meals
-          (user_id, id, name, serving_label, serving_weight_g, calories, protein_g, carbs_g, fat_g, fiber_g, sodium_mg, saturated_fat_g, sugar_g, source, notes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?)
+          (user_id, id, name, brand, serving_label, serving_weight_g, calories, protein_g, carbs_g, fat_g, fiber_g, sodium_mg, saturated_fat_g, sugar_g, source, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?)
          ON CONFLICT(user_id, id) DO UPDATE SET
           name = excluded.name,
+          brand = excluded.brand,
           serving_label = excluded.serving_label,
           serving_weight_g = excluded.serving_weight_g,
           calories = excluded.calories,
@@ -1929,6 +1998,7 @@ export async function dispatchTool(
           userId,
           mealId,
           mealName,
+          brand,
           servingLabel,
           servingWeightGrams,
           calories,
@@ -2058,7 +2128,8 @@ export async function dispatchTool(
 
       let scaleFactor: number;
       let loggedWeightGrams: number | undefined;
-      let entryName: string;
+      let loggedServingLabel: string | undefined;
+      const entryName = saved.name;
 
       if (requestedWeightGrams !== undefined) {
         if (saved.serving_weight_g === null || saved.serving_weight_g === undefined || saved.serving_weight_g <= 0) {
@@ -2068,17 +2139,21 @@ export async function dispatchTool(
         }
         scaleFactor = requestedWeightGrams / saved.serving_weight_g;
         loggedWeightGrams = round1(requestedWeightGrams);
-        const weightLabel = Number.isInteger(loggedWeightGrams)
-          ? `${loggedWeightGrams}g`
-          : `${loggedWeightGrams}g`;
-        entryName = `${saved.name} (${weightLabel})`;
+        loggedServingLabel = undefined;
       } else {
         scaleFactor = requestedServings ?? 1;
         loggedWeightGrams =
           saved.serving_weight_g !== null && saved.serving_weight_g !== undefined && saved.serving_weight_g > 0
             ? round1(saved.serving_weight_g * scaleFactor)
             : undefined;
-        entryName = scaleFactor === 1 ? saved.name : `${saved.name} (${scaleFactor}x)`;
+        const displayServings = round2(scaleFactor);
+        if (scaleFactor === 1) {
+          loggedServingLabel = saved.serving_label?.trim() || undefined;
+        } else {
+          loggedServingLabel = saved.serving_label?.trim()
+            ? `${displayServings}x ${saved.serving_label.trim()}`
+            : `${displayServings} servings`;
+        }
       }
 
       const servings = round2(scaleFactor);
@@ -2092,6 +2167,8 @@ export async function dispatchTool(
 
       const payload: PendingNutritionPayload = {
         name: entryName,
+        ...(saved.brand ? { brand: saved.brand } : {}),
+        ...(loggedServingLabel ? { servingLabel: loggedServingLabel.slice(0, 120) } : {}),
         calories: round1(saved.calories * scaleFactor),
         proteinGrams: round1(saved.protein_g * scaleFactor),
         carbsGrams: round1(saved.carbs_g * scaleFactor),
@@ -2364,6 +2441,7 @@ export async function dispatchTool(
 
     case "search_food_history": {
       const rawQuery = typeof args.query === "string" ? args.query.trim() : "";
+      const rawBrand = typeof args.brand === "string" ? args.brand.trim() : "";
       const rawStartDate =
         typeof args.startDate === "string" && args.startDate.trim()
           ? args.startDate.trim()
@@ -2411,17 +2489,25 @@ export async function dispatchTool(
       }
       const dateSql = dateClauses.join(" ");
 
-      let querySql = "";
-      const queryBindings: unknown[] = [];
-      if (rawQuery) {
-        const escaped = rawQuery
+      const escapeLike = (s: string) =>
+        s
           .toLowerCase()
           .replace(/\\/g, "\\\\")
           .replace(/%/g, "\\%")
           .replace(/_/g, "\\_");
-        querySql = "AND LOWER(name) LIKE ? ESCAPE '\\'";
-        queryBindings.push(`%${escaped}%`);
+
+      const filterClauses: string[] = [];
+      const filterBindings: unknown[] = [];
+      if (rawQuery) {
+        const pattern = `%${escapeLike(rawQuery)}%`;
+        filterClauses.push("AND (LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(brand, '')) LIKE ? ESCAPE '\\')");
+        filterBindings.push(pattern, pattern);
       }
+      if (rawBrand) {
+        filterClauses.push("AND LOWER(COALESCE(brand, '')) LIKE ? ESCAPE '\\'");
+        filterBindings.push(`%${escapeLike(rawBrand)}%`);
+      }
+      const querySql = filterClauses.join(" ");
 
       const cteSql = `
         WITH hc_dates AS (
@@ -2449,7 +2535,7 @@ export async function dispatchTool(
         ...dateBindings,
         userId,
         ...dateBindings,
-        ...queryBindings,
+        ...filterBindings,
       ];
 
       const summaryPromise = env.DB.prepare(
@@ -2457,7 +2543,7 @@ export async function dispatchTool(
          SELECT
            COUNT(*) AS total_entries,
            COUNT(DISTINCT date) AS total_days,
-           COUNT(DISTINCT LOWER(TRIM(name))) AS unique_foods,
+           COUNT(DISTINCT (LOWER(TRIM(name)) || char(31) || LOWER(TRIM(COALESCE(brand, ''))))) AS unique_foods,
            MIN(date) AS earliest_date,
            MAX(date) AS latest_date,
            COALESCE(SUM(calories), 0) AS total_calories,
@@ -2479,7 +2565,9 @@ export async function dispatchTool(
         `${cteSql}
          SELECT
            LOWER(TRIM(name)) AS norm_name,
+           LOWER(TRIM(COALESCE(brand, ''))) AS norm_brand,
            MAX(name) AS name,
+           MAX(brand) AS brand,
            COUNT(*) AS times_logged,
            COUNT(DISTINCT date) AS days_logged,
            MIN(date) AS first_date,
@@ -2497,14 +2585,16 @@ export async function dispatchTool(
            SUM(COALESCE(sodium_mg, 0)) AS total_sodium_mg,
            AVG(weight_g) AS avg_weight_g
          FROM effective_foods
-         GROUP BY norm_name
+         GROUP BY norm_name, norm_brand
          ORDER BY ${orderBySql}
          LIMIT ?`,
       )
         .bind(...cteBindings, limit)
         .all<{
           norm_name: string;
+          norm_brand: string;
           name: string;
+          brand: string | null;
           times_logged: number;
           days_logged: number;
           first_date: string;
@@ -2526,7 +2616,7 @@ export async function dispatchTool(
       const recentPromise = includeRecentEntries
         ? env.DB.prepare(
             `${cteSql}
-             SELECT id, date, start_time, name, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, source_app
+             SELECT id, date, start_time, name, brand, serving_label, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, source_app
              FROM effective_foods
              ORDER BY date DESC, start_time DESC
              LIMIT ?`,
@@ -2537,6 +2627,8 @@ export async function dispatchTool(
               date: string;
               start_time: string;
               name: string;
+              brand: string | null;
+              serving_label: string | null;
               calories: number;
               protein_g: number;
               carbs_g: number;
@@ -2556,6 +2648,7 @@ export async function dispatchTool(
 
       const foods = (foodsRes.results ?? []).map((f) => ({
         name: f.name,
+        ...(f.brand ? { brand: f.brand } : {}),
         timesLogged: Number(f.times_logged),
         daysLogged: Number(f.days_logged),
         firstDate: f.first_date,
@@ -2578,6 +2671,7 @@ export async function dispatchTool(
 
       const result: Record<string, unknown> = {
         query: rawQuery || null,
+        brand: rawBrand || null,
         startDate: rawStartDate,
         endDate: rawEndDate,
         sortBy,
@@ -2597,6 +2691,8 @@ export async function dispatchTool(
           date: e.date,
           startTime: e.start_time,
           name: e.name,
+          ...(e.brand ? { brand: e.brand } : {}),
+          ...(e.serving_label ? { servingLabel: e.serving_label } : {}),
           calories: round1(e.calories),
           proteinGrams: round1(e.protein_g),
           carbsGrams: round1(e.carbs_g),

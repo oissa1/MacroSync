@@ -1,6 +1,15 @@
 package com.omarissa.macrosync.data
 
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
+import com.omarissa.macrosync.health.HealthConnectMappers
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -18,6 +27,12 @@ val AppJson: Json = Json {
     encodeDefaults = true
     explicitNulls = false
     isLenient = true
+}
+
+val ExplicitNullsJson: Json = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+    explicitNulls = true
 }
 
 @Serializable
@@ -39,6 +54,9 @@ data class NutritionItemDto(
     val startTime: String,
     val endTime: String,
     val name: String,
+    val brand: String? = null,
+    val servingLabel: String? = null,
+    val weightGrams: Double? = null,
     val mealType: String = "unknown",
     val calories: Double = 0.0,
     val proteinGrams: Double = 0.0,
@@ -80,6 +98,9 @@ data class PendingWriteDto(
 @Serializable
 data class PendingNutritionPayload(
     val name: String? = null,
+    val brand: String? = null,
+    val servingLabel: String? = null,
+    val weightGrams: Double? = null,
     val mealType: String = "unknown",
     val calories: Double = 0.0,
     val proteinGrams: Double = 0.0,
@@ -110,6 +131,9 @@ data class PendingDeleteNutritionPayload(
 data class PendingUpdateNutritionPayload(
     val hcRecordId: String,
     val name: String? = null,
+    val brand: String? = null,
+    val servingLabel: String? = null,
+    val weightGrams: Double? = null,
     val mealType: String = "unknown",
     val calories: Double = 0.0,
     val proteinGrams: Double = 0.0,
@@ -155,6 +179,7 @@ data class RetryFailedWritesResponse(
 data class SavedMealDto(
     val id: String,
     val name: String,
+    val brand: String? = null,
     val servingLabel: String? = null,
     val servingWeightGrams: Double? = null,
     val calories: Double = 0.0,
@@ -230,6 +255,7 @@ data class TargetOverridesDto(
 data class UpsertSavedMealRequest(
     val id: String? = null,
     val name: String,
+    val brand: String? = null,
     val servingLabel: String? = null,
     val servingWeightGrams: Double? = null,
     val calories: Double,
@@ -237,6 +263,29 @@ data class UpsertSavedMealRequest(
     val carbsGrams: Double,
     val fatGrams: Double,
     val fiberGrams: Double = 0.0
+)
+
+@Serializable
+data class UpsertFoodLogRequest(
+    val hcRecordId: String,
+    val replacedHcRecordId: String? = null,
+    val date: String,
+    val startTime: String,
+    val endTime: String? = null,
+    val name: String,
+    val brand: String? = null,
+    val servingLabel: String? = null,
+    val weightGrams: Double? = null,
+    val mealType: String = "unknown",
+    val calories: Double = 0.0,
+    val proteinGrams: Double = 0.0,
+    val carbsGrams: Double = 0.0,
+    val fatGrams: Double = 0.0,
+    val fiberGrams: Double = 0.0,
+    val sodiumMg: Double? = null,
+    val saturatedFatGrams: Double? = null,
+    val sugarGrams: Double? = null,
+    val sourceApp: String = TodayFoodEntry.MACROSYNC_PACKAGE
 )
 
 data class StatusSummary(
@@ -382,6 +431,9 @@ data class MacroFactorImportResult(
 data class TodayFoodEntry(
     val hcRecordId: String,
     val name: String,
+    val brand: String? = null,
+    val servingLabel: String? = null,
+    val weightGrams: Double? = null,
     val mealType: String,
     val timeLabel: String,
     val startTimeEpochMs: Long,
@@ -395,10 +447,49 @@ data class TodayFoodEntry(
     val saturatedFatGrams: Double? = null,
     val sugarGrams: Double? = null,
     val sourceApp: String,
-    val canDelete: Boolean = sourceApp == MACROSYNC_PACKAGE
+    val isPending: Boolean = false,
+    val canDelete: Boolean = !isPending && sourceApp == MACROSYNC_PACKAGE
 ) {
+    fun formatPortionLabel(): String? {
+        val cleanServing = servingLabel?.trim()?.takeIf { it.isNotEmpty() }
+        val validWeight = weightGrams?.takeIf { it.isFinite() && it > 0.0 }
+        return when {
+            cleanServing != null && validWeight != null -> {
+                if (servingContainsGrams(cleanServing, validWeight)) {
+                    cleanServing
+                } else {
+                    "$cleanServing (${formatCompactGrams(validWeight)})"
+                }
+            }
+            validWeight != null -> formatCompactGrams(validWeight)
+            cleanServing != null -> cleanServing
+            else -> null
+        }
+    }
+
     companion object {
         const val MACROSYNC_PACKAGE = "com.omarissa.macrosync"
+        const val GEMINI_PENDING_SOURCE = "gemini-pending"
+        const val MACROSYNC_PENDING_SOURCE = "macro-sync-pending"
+        const val MACROFACTOR_XLSX_SOURCE = "macrofactor-xlsx"
+    }
+}
+
+private val GRAMS_IN_SERVING_REGEX = Regex("""(\d+(?:\.\d+)?)\s*g\b""", RegexOption.IGNORE_CASE)
+
+internal fun formatCompactGrams(grams: Double): String {
+    val rounded = grams.roundToInt().toDouble()
+    return if (abs(grams - rounded) < 0.05) {
+        "${rounded.toInt()}g"
+    } else {
+        String.format(Locale.US, "%.1fg", grams)
+    }
+}
+
+private fun servingContainsGrams(serving: String, grams: Double): Boolean {
+    return GRAMS_IN_SERVING_REGEX.findAll(serving).any { match ->
+        val value = match.groupValues.getOrNull(1)?.toDoubleOrNull() ?: return@any false
+        abs(value - grams) < 0.1
     }
 }
 
@@ -422,6 +513,9 @@ object FlexibleParsers {
         val obj = parsePendingWriteObject(element)
         return PendingNutritionPayload(
             name = obj.firstString("name", "foodName", "food_name", "title"),
+            brand = obj.firstString("brand"),
+            servingLabel = obj.firstString("servingLabel", "serving_label"),
+            weightGrams = obj.firstDouble("weightGrams", "weight_grams"),
             mealType = obj.firstString("mealType", "meal_type") ?: "unknown",
             calories = obj.firstDouble("calories", "kcal", "energyKcal", "energy_kcal") ?: 0.0,
             proteinGrams = obj.firstDouble("proteinGrams", "protein_grams", "protein", "proteinG") ?: 0.0,
@@ -463,6 +557,9 @@ object FlexibleParsers {
         return PendingUpdateNutritionPayload(
             hcRecordId = hcRecordId,
             name = nutrition.name,
+            brand = nutrition.brand,
+            servingLabel = nutrition.servingLabel,
+            weightGrams = nutrition.weightGrams,
             mealType = nutrition.mealType,
             calories = nutrition.calories,
             proteinGrams = nutrition.proteinGrams,
@@ -665,6 +762,7 @@ object FlexibleParsers {
             SavedMealDto(
                 id = id,
                 name = name,
+                brand = obj.firstString("brand"),
                 servingLabel = obj.firstString("servingLabel", "serving_label"),
                 servingWeightGrams = obj.firstDouble("servingWeightGrams", "serving_weight_g", "serving_weight_grams"),
                 calories = obj.firstDouble("calories", "kcal") ?: 0.0,
@@ -679,6 +777,103 @@ object FlexibleParsers {
                 notes = obj.firstString("notes")
             )
         }
+    }
+
+    private val WALL_CLOCK_TIME_REGEX = Regex("""T(\d{2}):(\d{2}):(\d{2})""")
+    private val TIME_LABEL_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("h:mm a", Locale.US)
+
+    fun parseFoodLogEntries(
+        jsonText: String,
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): Map<String, List<TodayFoodEntry>> {
+        val root = AppJson.parseToJsonElement(jsonText).jsonObject
+        val array = root["entries"] as? JsonArray ?: return emptyMap()
+        val grouped = linkedMapOf<String, MutableList<TodayFoodEntry>>()
+
+        for (item in array) {
+            val obj = item as? JsonObject ?: continue
+            val id = obj.firstString("id", "hcRecordId", "hc_record_id") ?: continue
+            val name = obj.firstString("name", "foodName", "food_name") ?: "Food Entry"
+            val sourceApp = obj.firstString("sourceApp", "source_app") ?: ""
+            val isPending = obj["isPending"]?.jsonPrimitive?.booleanOrNull
+                ?: (sourceApp == TodayFoodEntry.GEMINI_PENDING_SOURCE ||
+                    sourceApp == TodayFoodEntry.MACROSYNC_PENDING_SOURCE)
+            val startTimeRaw = obj.firstString("startTime", "start_time")
+            val endTimeRaw = obj.firstString("endTime", "end_time")
+            val dateRaw = obj.firstString("date")
+
+            val parsedInstant = startTimeRaw?.let { parseIsoInstant(it) }
+            val dateKey = dateRaw
+                ?: parsedInstant?.let { HealthConnectMappers.formatLocalDate(it, zoneId) }
+                ?: continue
+
+            val isMacroFactorXlsx = sourceApp.equals(TodayFoodEntry.MACROFACTOR_XLSX_SOURCE, ignoreCase = true)
+            val wallClockMatch = startTimeRaw?.let { WALL_CLOCK_TIME_REGEX.find(it) }
+
+            val timeLabel: String
+            val startEpochMs: Long
+            if (isMacroFactorXlsx && wallClockMatch != null) {
+                val hour = wallClockMatch.groupValues[1].toInt()
+                val minute = wallClockMatch.groupValues[2].toInt()
+                val second = wallClockMatch.groupValues[3].toInt()
+                val localTime = runCatching { LocalTime.of(hour, minute, second) }.getOrElse { LocalTime.MIDNIGHT }
+                timeLabel = if (id.startsWith("mf-xlsx-daily-") && localTime == LocalTime.MIDNIGHT) {
+                    "Daily Total"
+                } else {
+                    localTime.format(TIME_LABEL_FORMATTER)
+                }
+                startEpochMs = runCatching {
+                    LocalDate.parse(dateKey).atTime(localTime).atZone(zoneId).toInstant().toEpochMilli()
+                }.getOrElse { parsedInstant?.toEpochMilli() ?: 0L }
+            } else {
+                startEpochMs = parsedInstant?.toEpochMilli()
+                    ?: runCatching {
+                        LocalDate.parse(dateKey).atStartOfDay(zoneId).toInstant().toEpochMilli()
+                    }.getOrElse { 0L }
+                timeLabel = parsedInstant?.let { HealthConnectMappers.formatLocalTime(it, zoneId) } ?: ""
+            }
+
+            val endEpochMs = endTimeRaw
+                ?.let { parseIsoInstant(it)?.toEpochMilli() }
+                ?.takeIf { it > startEpochMs }
+                ?: (startEpochMs + 60_000L)
+
+            val entry = TodayFoodEntry(
+                hcRecordId = id,
+                name = name,
+                brand = obj.firstString("brand"),
+                servingLabel = obj.firstString("servingLabel", "serving_label"),
+                weightGrams = obj.firstDouble("weightGrams", "weight_grams")?.takeIf { it.isFinite() && it > 0.0 },
+                mealType = obj.firstString("mealType", "meal_type") ?: "unknown",
+                timeLabel = timeLabel,
+                startTimeEpochMs = startEpochMs,
+                endTimeEpochMs = endEpochMs,
+                calories = obj.firstDouble("calories", "kcal") ?: 0.0,
+                proteinGrams = obj.firstDouble("proteinGrams", "protein_grams", "protein") ?: 0.0,
+                carbsGrams = obj.firstDouble("carbsGrams", "carbs_grams", "carbs") ?: 0.0,
+                fatGrams = obj.firstDouble("fatGrams", "fat_grams", "fat") ?: 0.0,
+                fiberGrams = obj.firstDouble("fiberGrams", "fiber_grams", "fiber") ?: 0.0,
+                sodiumMg = obj.firstDouble("sodiumMg", "sodium_mg", "sodium"),
+                saturatedFatGrams = obj.firstDouble("saturatedFatGrams", "saturated_fat_grams", "saturatedFat", "saturated_fat"),
+                sugarGrams = obj.firstDouble("sugarGrams", "sugar_grams", "sugar", "sugars"),
+                sourceApp = sourceApp,
+                isPending = isPending,
+                canDelete = !isPending && sourceApp == TodayFoodEntry.MACROSYNC_PACKAGE
+            )
+            grouped.getOrPut(dateKey) { mutableListOf() }.add(entry)
+        }
+
+        return grouped.mapValues { (_, list) ->
+            list.sortedBy { it.startTimeEpochMs }
+        }
+    }
+
+    private fun parseIsoInstant(raw: String): Instant? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        return runCatching { OffsetDateTime.parse(trimmed).toInstant() }
+            .recoverCatching { Instant.parse(trimmed) }
+            .getOrNull()
     }
 
     private fun JsonObject.toMacroTotals(): MacroTotals {

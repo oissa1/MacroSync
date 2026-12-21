@@ -214,6 +214,7 @@ export function formatSavedMeal(row: SavedMealRow): Record<string, unknown> {
   return {
     id: row.id,
     name: row.name,
+    brand: row.brand ?? null,
     servingLabel: row.serving_label,
     ...(row.serving_weight_g !== null && row.serving_weight_g !== undefined
       ? { servingWeightGrams: round1(row.serving_weight_g) }

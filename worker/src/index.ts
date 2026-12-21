@@ -22,11 +22,13 @@ import { checkRateLimit } from "./rate_limit";
 import {
   handleApiStatus,
   handleDeleteSavedMeal,
+  handleGetFoodLog,
   handleGetSavedMeals,
   handleHealthConnectSync,
   handleRetryFailedSync,
   handleSyncAck,
   handleUpdateTargetOverrides,
+  handleUpsertFoodLogEntry,
   handleUpsertSavedMeal,
 } from "./sync";
 
@@ -144,6 +146,12 @@ const handler: ExportedHandler<Env> = {
       }
       if (path === "/api/sync/retry-failed") {
         return await handleRetryFailedSync(request, env);
+      }
+      if (path === "/api/food-log") {
+        return await handleGetFoodLog(request, env);
+      }
+      if (path === "/api/food-log/upsert") {
+        return await handleUpsertFoodLogEntry(request, env);
       }
       if (path === "/api/saved-meals") {
         if (request.method === "POST" || request.method === "PUT") {

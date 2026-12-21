@@ -180,6 +180,7 @@ function slugifyMealName(name: string): string {
 export interface ParsedSavedMeal {
   id: string;
   name: string;
+  brand: string | null;
   servingLabel: string | null;
   servingWeightGrams: number | null;
   calories: number;
@@ -226,6 +227,8 @@ export interface ParsedFoodLogEntry {
   date: string;
   startTime: string;
   name: string;
+  brand: string | null;
+  servingLabel: string | null;
   calories: number;
   proteinGrams: number;
   carbsGrams: number;
@@ -275,6 +278,67 @@ function looksLikeUtf8Csv(bytes: Uint8Array): boolean {
   return Boolean(firstLine && firstLine.includes(","));
 }
 
+function formatQtyForLabel(qty: number): string {
+  const rounded = Math.round(qty * 100) / 100;
+  return Number.isInteger(rounded) ? String(rounded) : String(rounded);
+}
+
+function formatFoodLogServingLabel(rawSize: unknown, rawQty: number | null): string | null {
+  const sizeStr = rawSize !== null && rawSize !== undefined ? String(rawSize).trim() : "";
+  if (!sizeStr) return null;
+  const unitNorm = sizeStr.toLowerCase();
+  if (unitNorm === "g" || unitNorm === "gram" || unitNorm === "grams") return null;
+  const label =
+    rawQty !== null && rawQty > 0 ? `${formatQtyForLabel(rawQty)} ${sizeStr}` : sizeStr;
+  return label.slice(0, 120);
+}
+
+function extractHistoryBrandMap(workbook: XLSX.WorkBook): Map<string, string> {
+  const rawMap = new Map<string, string | null>();
+  for (const sheetName of workbook.SheetNames) {
+    const sheetNorm = normKey(sheetName);
+    if (sheetNorm !== "history") continue;
+    const sheet = workbook.Sheets[sheetName];
+    if (!sheet) continue;
+    const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: null });
+    if (rows.length === 0) continue;
+    const headers = Object.keys(rows[0] ?? {});
+    const nameCol = findColumn(headers, [
+      (h) => h === "food name",
+      (h) => h === "name",
+      (h) => h.includes("food") && h.includes("name"),
+      (h) => h === "food",
+    ]);
+    if (!nameCol) continue;
+    for (const row of rows) {
+      const val = row[nameCol];
+      if (typeof val !== "string") continue;
+      const trimmed = val.trim();
+      if (!trimmed) continue;
+      const lower = trimmed.toLowerCase();
+      const idx = lower.lastIndexOf(" by ");
+      if (idx <= 0) continue;
+      const foodName = trimmed.slice(0, idx).trim();
+      const brand = trimmed.slice(idx + 4).trim().slice(0, 120);
+      if (!foodName || !brand) continue;
+      const key = foodName.toLowerCase();
+      if (!rawMap.has(key)) {
+        rawMap.set(key, brand);
+      } else {
+        const existing = rawMap.get(key);
+        if (existing !== null && existing !== undefined && existing.toLowerCase() !== brand.toLowerCase()) {
+          rawMap.set(key, null);
+        }
+      }
+    }
+  }
+  const cleanMap = new Map<string, string>();
+  for (const [k, v] of rawMap.entries()) {
+    if (v !== null) cleanMap.set(k, v);
+  }
+  return cleanMap;
+}
+
 export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): MacroFactorImportSummary {
   const isCsv = (filename ?? "").toLowerCase().endsWith(".csv") || looksLikeUtf8Csv(bytes);
   const workbook = isCsv
@@ -286,6 +350,7 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
     : XLSX.read(bytes, { type: "array", cellDates: false });
 
   const sheetsFound = [...workbook.SheetNames];
+  const historyBrandMap = extractHistoryBrandMap(workbook);
   const targets = new Map<number, ParsedTarget>();
   const explicitProgramDows = new Set<number>();
   const expenditureByDate = new Map<string, ParsedExpenditure>();
@@ -333,6 +398,7 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
     if (!sheet) continue;
 
     const sheetNorm = normKey(sheetName);
+    if (sheetNorm === "history") continue;
     const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: null });
     if (rows.length === 0) continue;
 
@@ -381,6 +447,9 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
 
     if (!isExcludedFromFoodLog && (isNamedFoodLog || (flDateCol && flNameCol && flCalCol))) {
       const flTimeCol = findColumn(headers, [(h) => h === "time", (h) => h.startsWith("time ")]);
+      const flServingSizeCol = findColumn(headers, [
+        (h) => h === "serving size" || h.includes("serving size"),
+      ]);
       const flQtyCol = findColumn(headers, [
         (h) => h === "serving qty" || h === "qty" || h === "quantity" || h.includes("serving qty"),
       ]);
@@ -472,12 +541,19 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
 
           const seq = (foodLogSeqByDate.get(dateStr) ?? 0) + 1;
           foodLogSeqByDate.set(dateStr, seq);
+          const trimmedName = rawName.trim();
+          const brand = historyBrandMap.get(trimmedName.toLowerCase()) ?? null;
+          const servingLabel = flServingSizeCol
+            ? formatFoodLogServingLabel(row[flServingSizeCol], rawQty)
+            : null;
 
           foodLogEntries.push({
             id: `mf-xlsx-food-${dateStr}-${String(seq).padStart(4, "0")}`,
             date: dateStr,
             startTime: `${dateStr}T${timeStr}Z`,
-            name: rawName.trim(),
+            name: trimmedName,
+            brand,
+            servingLabel,
             calories: round1(cal),
             proteinGrams: round1(pro ?? 0),
             carbsGrams: round1(carb ?? 0),
@@ -561,6 +637,7 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
           savedMealsBySlug.set(slug, {
             id,
             name,
+            brand: historyBrandMap.get(name.toLowerCase()) ?? null,
             servingLabel: "1 serving",
             servingWeightGrams: rawWeight !== null && rawWeight > 0 ? round1(rawWeight / divisor) : null,
             calories: round1(rawCal / divisor),
@@ -658,6 +735,7 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
           savedMealsBySlug.set(slug, {
             id,
             name,
+            brand: historyBrandMap.get(name.toLowerCase()) ?? null,
             servingLabel,
             servingWeightGrams: weightVal !== null && weightVal > 0 ? round1(weightVal) : null,
             calories: round1(cal),
@@ -1275,14 +1353,14 @@ export async function handleMacroFactorImport(request: Request, env: Env): Promi
     );
   }
 
-  // Pack 5 Food Log rows per multi-row INSERT (5 * 15 = 75 bind params <= D1's 100-param limit)
+  // Pack 5 Food Log rows per multi-row INSERT (5 * 17 = 85 bind params <= D1's 100-param limit)
   const FOOD_LOG_ROWS_PER_STMT = 5;
   for (let i = 0; i < parsed.foodLogEntries.length; i += FOOD_LOG_ROWS_PER_STMT) {
     const chunk = parsed.foodLogEntries.slice(i, i + FOOD_LOG_ROWS_PER_STMT);
     const valueTuples = chunk
       .map(
         () =>
-          "(?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'macrofactor-xlsx', 0, ?)",
+          "(?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'macrofactor-xlsx', 0, ?)",
       )
       .join(", ");
     const bindings: unknown[] = [];
@@ -1293,6 +1371,8 @@ export async function handleMacroFactorImport(request: Request, env: Env): Promi
         entry.date,
         entry.startTime,
         entry.name,
+        entry.brand,
+        entry.servingLabel,
         entry.calories,
         entry.proteinGrams,
         entry.carbsGrams,
@@ -1308,12 +1388,14 @@ export async function handleMacroFactorImport(request: Request, env: Env): Promi
     statements.push(
       env.DB.prepare(
         `INSERT INTO nutrition_entries
-          (user_id, id, date, start_time, end_time, name, meal_type, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, saturated_fat_g, sugar_g, source_app, deleted, updated_at)
+          (user_id, id, date, start_time, end_time, name, brand, serving_label, meal_type, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, saturated_fat_g, sugar_g, source_app, deleted, updated_at)
          VALUES ${valueTuples}
          ON CONFLICT(user_id, id) DO UPDATE SET
           date = excluded.date,
           start_time = excluded.start_time,
           name = excluded.name,
+          brand = excluded.brand,
+          serving_label = excluded.serving_label,
           calories = excluded.calories,
           protein_g = excluded.protein_g,
           carbs_g = excluded.carbs_g,
@@ -1343,10 +1425,11 @@ export async function handleMacroFactorImport(request: Request, env: Env): Promi
     statements.push(
       env.DB.prepare(
         `INSERT INTO saved_meals
-          (user_id, id, name, serving_label, serving_weight_g, calories, protein_g, carbs_g, fat_g, fiber_g, sodium_mg, saturated_fat_g, sugar_g, source, notes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+          (user_id, id, name, brand, serving_label, serving_weight_g, calories, protein_g, carbs_g, fat_g, fiber_g, sodium_mg, saturated_fat_g, sugar_g, source, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
          ON CONFLICT(user_id, id) DO UPDATE SET
           name = excluded.name,
+          brand = COALESCE(excluded.brand, saved_meals.brand),
           serving_label = excluded.serving_label,
           serving_weight_g = COALESCE(excluded.serving_weight_g, saved_meals.serving_weight_g),
           calories = excluded.calories,
@@ -1363,6 +1446,7 @@ export async function handleMacroFactorImport(request: Request, env: Env): Promi
         userId,
         meal.id,
         meal.name,
+        meal.brand,
         meal.servingLabel,
         meal.servingWeightGrams,
         meal.calories,

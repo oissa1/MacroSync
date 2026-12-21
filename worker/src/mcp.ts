@@ -38,6 +38,7 @@ const SERVER_INSTRUCTIONS = [
   "2. Use `get_food_log`, `get_nutrition_history`, `search_food_history`, `get_targets_and_expenditure`, and `get_weight_history` for detailed historical analysis (use `search_food_history` for all-time food frequency, keyword search, and top macro-driver questions).",
   "3. Only call write tools (`log_food`, `log_weight`, `update_targets_and_expenditure`) when the user explicitly asks to log food/weight or update their macro targets/expenditure.",
   "4. Food and weight entries logged via Gemini are queued for the Android companion app to sync into Health Connect (so MacroFactor imports them automatically), and immediately count toward today's totals.",
+  "5. When calling `log_food`, `edit_food`, or `save_meal`, put restaurant or brand names into `brand`, portion descriptions into `servingLabel` (e.g., '1 burger', '2 cookies', '70% order'), and portion weight into `weightGrams` instead of stuffing brand/weight into `name`.",
 ].join("\n");
 
 const BASE_HEADERS: Record<string, string> = {

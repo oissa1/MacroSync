@@ -2421,13 +2421,15 @@ describe("MCP delete_food & edit_food Tools + Sync Ack", () => {
     expect(logRes.result.structuredContent.servings).toBe(1.5);
     const loggedEntry = logRes.result.structuredContent.entry as {
       name: string;
+      servingLabel?: string;
       calories: number;
       proteinGrams: number;
       sodiumMg: number;
       saturatedFatGrams: number;
       sugarGrams: number;
     };
-    expect(loggedEntry.name).toBe("greek yogurt bowl (1.5x)");
+    expect(loggedEntry.name).toBe("greek yogurt bowl");
+    expect(loggedEntry.servingLabel).toBe("1.5x 1 large bowl");
     expect(loggedEntry.calories).toBe(540);
     expect(loggedEntry.proteinGrams).toBe(52.5);
     expect(loggedEntry.sodiumMg).toBe(210);
@@ -3347,7 +3349,7 @@ describe("MCP delete_food & edit_food Tools + Sync Ack", () => {
     };
     expect(logScaledJson.result.isError).toBe(false);
     expect(logScaledJson.result.structuredContent.servings).toBe(1.75);
-    expect(logScaledJson.result.structuredContent.entry.name).toBe("Kirkland Ground Beef (175g)");
+    expect(logScaledJson.result.structuredContent.entry.name).toBe("Kirkland Ground Beef");
     expect(logScaledJson.result.structuredContent.entry.calories).toBe(350);
     expect(logScaledJson.result.structuredContent.entry.proteinGrams).toBe(49);
     expect(logScaledJson.result.structuredContent.entry.fatGrams).toBe(17.5);
@@ -3403,7 +3405,7 @@ describe("MCP delete_food & edit_food Tools + Sync Ack", () => {
             hcRecordId: "hc-beef-175",
             date: "2026-12-02",
             startTime: "2026-12-02T20:00:00Z",
-            name: "Kirkland Ground Beef (175g)",
+            name: "Kirkland Ground Beef",
             calories: 350,
             proteinGrams: 49,
             carbsGrams: 0,
@@ -3800,7 +3802,7 @@ describe("MCP delete_food & edit_food Tools + Sync Ack", () => {
     expect(logJson.result.structuredContent.pendingEntries).toHaveLength(1);
     expect(logJson.result.structuredContent.pendingEntries[0]?.weightGrams).toBe(34);
     expect(logJson.result.structuredContent.pendingEntries[0]?.name).toBe(
-      "Natural Delights Organic Pitted Medjool Dates (34g)",
+      "Natural Delights Organic Pitted Medjool Dates",
     );
 
     // Verify GET /api/status returns targetsByDayOfWeek keyed by 0..6
@@ -4702,6 +4704,8 @@ describe("Item-Level Food Log Import & search_food_history Tool", () => {
       date: "2026-03-01",
       startTime: "2026-03-01T07:30:00Z",
       name: "Black Coffee",
+      brand: null,
+      servingLabel: null,
       calories: 0,
       proteinGrams: 0,
       carbsGrams: 0,
@@ -4717,6 +4721,8 @@ describe("Item-Level Food Log Import & search_food_history Tool", () => {
       date: "2026-03-01",
       startTime: "2026-03-01T12:15:00Z",
       name: "Turkey Sandwich",
+      brand: null,
+      servingLabel: null,
       calories: 520.3,
       proteinGrams: 42.1,
       carbsGrams: 48,
@@ -5182,6 +5188,620 @@ describe("Item-Level Food Log Import & search_food_history Tool", () => {
       name: "Chicken Breast Boneless Skinless Raw",
       totalProteinGrams: 92,
       avgWeightGrams: 453.3,
+    });
+  });
+});
+
+describe("First-class brand & serving_label + /api/food-log endpoints", () => {
+  it("supports GET /api/food-log with date/range/days, 3-tier precedence, and deduplicated pending writes", async () => {
+    const env = createTestEnv();
+    const { accessToken } = await performOAuthFlow(env, "macros:read macros:write");
+    const { deviceToken } = await signInMobileUser(env, DEFAULT_USER);
+
+    // Seed Tier 2 daily total on 2026-12-18 (should show) and 2026-12-19 (suppressed by Tier 1)
+    // Seed Tier 1 mf-xlsx-food on 2026-12-19 (should show) and 2026-12-20 (suppressed by Tier 0)
+    // Seed Tier 0 HC entry on 2026-12-20 with brand + servingLabel + weightGrams
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO nutrition_entries (user_id, id, date, start_time, end_time, name, brand, serving_label, meal_type, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, saturated_fat_g, sugar_g, source_app, deleted, updated_at)
+         VALUES
+           ((SELECT id FROM users WHERE email = ?), 'mf-xlsx-daily-2026-12-18', '2026-12-18', '2026-12-18T00:00:00Z', NULL, 'MacroFactor Daily Total', NULL, NULL, NULL, 2000, 150, 200, 60, 25, NULL, NULL, NULL, NULL, 'macrofactor-xlsx', 0, '2026-12-18T00:00:00Z'),
+           ((SELECT id FROM users WHERE email = ?), 'mf-xlsx-daily-2026-12-19', '2026-12-19', '2026-12-19T00:00:00Z', NULL, 'MacroFactor Daily Total', NULL, NULL, NULL, 9999, 999, 999, 999, 0, NULL, NULL, NULL, NULL, 'macrofactor-xlsx', 0, '2026-12-19T00:00:00Z'),
+           ((SELECT id FROM users WHERE email = ?), 'mf-xlsx-food-2026-12-19-0001', '2026-12-19', '2026-12-19T12:00:00Z', NULL, 'Protein Shake', 'Fairlife', '1 bottle', NULL, 150, 30, 4, 2.5, 0, 340, 240, 1.5, 2, 'macrofactor-xlsx', 0, '2026-12-19T12:00:00Z'),
+           ((SELECT id FROM users WHERE email = ?), 'mf-xlsx-food-2026-12-20-0001', '2026-12-20', '2026-12-20T12:00:00Z', NULL, 'Suppressed Food', NULL, NULL, NULL, 8888, 100, 100, 100, 0, NULL, NULL, NULL, NULL, 'macrofactor-xlsx', 0, '2026-12-20T12:00:00Z'),
+           ((SELECT id FROM users WHERE email = ?), 'hc-real-1', '2026-12-20', '2026-12-20T22:29:00Z', '2026-12-20T22:30:00Z', 'Double-Double, Mustard Fried', 'In-N-Out', '1 burger', 'lunch', 543, 34, 41, 27, 2, 280, 1440, 11, 7, 'com.omarissa.macrosync', 0, '2026-12-20T22:30:00Z')`,
+      ).bind(
+        DEFAULT_USER.email,
+        DEFAULT_USER.email,
+        DEFAULT_USER.email,
+        DEFAULT_USER.email,
+        DEFAULT_USER.email,
+      ),
+    ]);
+
+    // Queue a pending Gemini food entry on 2026-12-20 with brand + servingLabel + weightGrams
+    await invoke(env, "/mcp", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "log_food",
+          arguments: {
+            name: "Chocolate Chip Cookie",
+            brand: "Costco",
+            servingLabel: "2 cookies",
+            weightGrams: 110,
+            calories: 420,
+            proteinGrams: 5,
+            carbsGrams: 58,
+            fatGrams: 20,
+            fiberGrams: 2,
+            mealType: "snack",
+            date: "2026-12-20",
+            time: "18:00",
+          },
+        },
+      }),
+    });
+
+    // Also insert a pending write whose hc_record_id is ALREADY in nutrition_entries (must be skipped)
+    await env.DB.prepare(
+      `INSERT INTO pending_writes (id, user_id, kind, payload_json, status, hc_record_id, error, created_at, updated_at)
+       VALUES ('pw-already-synced', (SELECT id FROM users WHERE email = ?), 'nutrition', ?, 'pending', 'hc-real-1', NULL, '2026-12-20T22:28:00Z', '2026-12-20T22:28:00Z')`,
+    )
+      .bind(
+        DEFAULT_USER.email,
+        JSON.stringify({
+          name: "Duplicate Synced",
+          date: "2026-12-20",
+          startTime: "2026-12-20T22:29:00Z",
+          calories: 543,
+          proteinGrams: 34,
+          carbsGrams: 41,
+          fatGrams: 27,
+          fiberGrams: 2,
+        }),
+      )
+      .run();
+
+    // Query range 2026-12-18..2026-12-20
+    const rangeRes = await invoke(
+      env,
+      "/api/food-log?startDate=2026-12-18&endDate=2026-12-20",
+      { headers: { Authorization: `Bearer ${deviceToken}` } },
+    );
+    expect(rangeRes.status).toBe(200);
+    const rangeJson = (await rangeRes.json()) as {
+      ok: boolean;
+      startDate: string;
+      endDate: string;
+      timezone: string;
+      entries: Array<Record<string, unknown>>;
+    };
+    expect(rangeJson.ok).toBe(true);
+    expect(rangeJson.startDate).toBe("2026-12-18");
+    expect(rangeJson.endDate).toBe("2026-12-20");
+    expect(rangeJson.entries).toHaveLength(4);
+    expect(rangeJson.entries.map((e) => e.id)).toEqual([
+      "mf-xlsx-daily-2026-12-18",
+      "mf-xlsx-food-2026-12-19-0001",
+      "hc-real-1",
+      expect.any(String),
+    ]);
+    expect(rangeJson.entries[1]).toMatchObject({
+      name: "Protein Shake",
+      brand: "Fairlife",
+      servingLabel: "1 bottle",
+      weightGrams: 340,
+      isPending: false,
+    });
+    expect(rangeJson.entries[2]).toMatchObject({
+      id: "hc-real-1",
+      name: "Double-Double, Mustard Fried",
+      brand: "In-N-Out",
+      servingLabel: "1 burger",
+      weightGrams: 280,
+      endTime: "2026-12-20T22:30:00Z",
+      isPending: false,
+    });
+    expect(rangeJson.entries[3]).toMatchObject({
+      name: "Chocolate Chip Cookie",
+      brand: "Costco",
+      servingLabel: "2 cookies",
+      weightGrams: 110,
+      endTime: null,
+      sourceApp: "gemini-pending",
+      isPending: true,
+    });
+
+    // Reject range > 31 days
+    const tooWide = await invoke(
+      env,
+      "/api/food-log?startDate=2026-10-01&endDate=2026-12-01",
+      { headers: { Authorization: `Bearer ${deviceToken}` } },
+    );
+    expect(tooWide.status).toBe(400);
+
+    // Single date query
+    const singleRes = await invoke(env, "/api/food-log?date=2026-12-19", {
+      headers: { Authorization: `Bearer ${deviceToken}` },
+    });
+    const singleJson = (await singleRes.json()) as { entries: Array<{ id: string }> };
+    expect(singleJson.entries.map((e) => e.id)).toEqual(["mf-xlsx-food-2026-12-19-0001"]);
+  });
+
+  it("supports POST /api/food-log/upsert (create, replacedHcRecordId, explicit null clear)", async () => {
+    const env = createTestEnv();
+    const { deviceToken } = await signInMobileUser(env, DEFAULT_USER);
+
+    // 1. Create entry with brand, servingLabel, weightGrams
+    const createRes = await invoke(env, "/api/food-log/upsert", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        hcRecordId: "hc-upsert-1",
+        date: "2026-12-20",
+        startTime: "2026-12-20T19:00:00Z",
+        endTime: "2026-12-20T19:15:00Z",
+        name: "Burrito Bowl",
+        brand: "Chipotle",
+        servingLabel: "1 bowl",
+        weightGrams: 480,
+        mealType: "dinner",
+        calories: 780,
+        proteinGrams: 52,
+        carbsGrams: 84,
+        fatGrams: 26,
+        fiberGrams: 12,
+        sodiumMg: 1850,
+        saturatedFatGrams: 9,
+        sugarGrams: 4,
+        sourceApp: "com.omarissa.macrosync",
+      }),
+    });
+    expect(createRes.status).toBe(200);
+    expect(await createRes.json()).toEqual({ ok: true, id: "hc-upsert-1" });
+
+    // 2. Edit replacing hcRecordId and explicitly clearing brand, servingLabel, weightGrams to null
+    const editRes = await invoke(env, "/api/food-log/upsert", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        hcRecordId: "hc-upsert-2",
+        replacedHcRecordId: "hc-upsert-1",
+        date: "2026-12-20",
+        startTime: "2026-12-20T19:00:00Z",
+        name: "Homemade Burrito Bowl",
+        brand: null,
+        servingLabel: null,
+        weightGrams: null,
+        mealType: "dinner",
+        calories: 700,
+        proteinGrams: 55,
+        carbsGrams: 70,
+        fatGrams: 20,
+        sourceApp: "com.omarissa.macrosync",
+      }),
+    });
+    expect(editRes.status).toBe(200);
+    expect(await editRes.json()).toEqual({ ok: true, id: "hc-upsert-2" });
+
+    const oldRow = await env.DB.prepare("SELECT deleted FROM nutrition_entries WHERE id = ?")
+      .bind("hc-upsert-1")
+      .first<{ deleted: number }>();
+    expect(oldRow).toEqual({ deleted: 1 });
+
+    const newRow = await env.DB.prepare(
+      "SELECT name, brand, serving_label, weight_g, calories, deleted FROM nutrition_entries WHERE id = ?",
+    )
+      .bind("hc-upsert-2")
+      .first();
+    expect(newRow).toEqual({
+      name: "Homemade Burrito Bowl",
+      brand: null,
+      serving_label: null,
+      weight_g: null,
+      calories: 700,
+      deleted: 0,
+    });
+  });
+
+  it("preserves structured name, brand, serving_label, weight_g across bare HC sync and writes on sync ack conflict", async () => {
+    const env = createTestEnv();
+    const { accessToken } = await performOAuthFlow(env, "macros:read macros:write");
+    const { deviceToken } = await signInMobileUser(env, DEFAULT_USER);
+
+    // 1. Queue food with brand + servingLabel + weightGrams via MCP
+    const logRes = await invoke(env, "/mcp", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "log_food",
+          arguments: {
+            name: "Double-Double, Mustard Fried",
+            brand: "In-N-Out",
+            servingLabel: "1 burger",
+            weightGrams: 280,
+            calories: 543,
+            proteinGrams: 34,
+            carbsGrams: 41,
+            fatGrams: 27,
+            date: "2026-12-20",
+            time: "14:29",
+          },
+        },
+      }),
+    });
+    const logJson = (await logRes.json()) as {
+      result: { structuredContent: { pendingWriteId: string } };
+    };
+    const pendingId = logJson.result.structuredContent.pendingWriteId;
+
+    // 2. Simulate HC sync arriving BEFORE ack (bare record without brand/servingLabel/weightGrams)
+    await invoke(env, "/api/sync/health-connect", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        nutrition: [
+          {
+            hcRecordId: "hc-innout-1",
+            date: "2026-12-20",
+            startTime: "2026-12-20T22:29:00Z",
+            name: "In-N-Out Double-Double (bare)",
+            calories: 543,
+            proteinGrams: 34,
+            carbsGrams: 41,
+            fatGrams: 27,
+            sourceApp: "com.omarissa.macrosync",
+          },
+        ],
+      }),
+    });
+
+    // 3. Now /api/sync/ack arrives -> ON CONFLICT MUST update name, brand, serving_label, weight_g
+    const ackRes = await invoke(env, "/api/sync/ack", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        results: [{ id: pendingId, status: "applied", hcRecordId: "hc-innout-1" }],
+      }),
+    });
+    expect(ackRes.status).toBe(200);
+
+    const afterAckRow = await env.DB.prepare(
+      "SELECT name, brand, serving_label, weight_g FROM nutrition_entries WHERE id = ?",
+    )
+      .bind("hc-innout-1")
+      .first();
+    expect(afterAckRow).toEqual({
+      name: "Double-Double, Mustard Fried",
+      brand: "In-N-Out",
+      serving_label: "1 burger",
+      weight_g: 280,
+    });
+
+    // 4. Subsequent bare HC sync MUST preserve structured name, brand, serving_label, weight_g
+    await invoke(env, "/api/sync/health-connect", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        nutrition: [
+          {
+            hcRecordId: "hc-innout-1",
+            date: "2026-12-20",
+            startTime: "2026-12-20T22:29:00Z",
+            name: "Overwritten Bare Name",
+            calories: 550,
+            proteinGrams: 35,
+            carbsGrams: 41,
+            fatGrams: 27,
+            sourceApp: "com.omarissa.macrosync",
+          },
+        ],
+      }),
+    });
+
+    const afterBareSyncRow = await env.DB.prepare(
+      "SELECT name, brand, serving_label, weight_g, calories FROM nutrition_entries WHERE id = ?",
+    )
+      .bind("hc-innout-1")
+      .first();
+    expect(afterBareSyncRow).toEqual({
+      name: "Double-Double, Mustard Fried",
+      brand: "In-N-Out",
+      serving_label: "1 burger",
+      weight_g: 280,
+      calories: 550,
+    });
+  });
+
+  it("supports brand across save_meal, get_saved_meals, log_saved_meal, edit_food, and search_food_history", async () => {
+    const env = createTestEnv();
+    const { accessToken } = await performOAuthFlow(env, "macros:read macros:write");
+    const { deviceToken } = await signInMobileUser(env, DEFAULT_USER);
+
+    const callTool = async (name: string, args: Record<string, unknown>) => {
+      const res = await invoke(env, "/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        result: { isError?: boolean; structuredContent: Record<string, unknown> };
+      };
+    };
+
+    // save_meal with brand
+    const savedRes = await callTool("save_meal", {
+      name: "Animal Style Burger",
+      brand: "In-N-Out",
+      servingLabel: "1 burger",
+      calories: 540,
+      proteinGrams: 34,
+      carbsGrams: 40,
+      fatGrams: 27,
+    });
+    expect(savedRes.result.structuredContent.meal).toMatchObject({
+      name: "Animal Style Burger",
+      brand: "In-N-Out",
+      servingLabel: "1 burger",
+    });
+
+    // GET /api/saved-meals filters by brand
+    const apiMeals = await invoke(env, "/api/saved-meals?query=in-n-out", {
+      headers: { Authorization: `Bearer ${deviceToken}` },
+    });
+    const apiMealsJson = (await apiMeals.json()) as { meals: Array<{ brand: string; name: string }> };
+    expect(apiMealsJson.meals).toHaveLength(1);
+    expect(apiMealsJson.meals[0]).toMatchObject({ name: "Animal Style Burger", brand: "In-N-Out" });
+
+    // POST /api/saved-meals accepts brand
+    const upsertApi = await invoke(env, "/api/saved-meals", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        name: "Greek Yogurt",
+        brand: "Fage",
+        servingLabel: "1 cup",
+        calories: 130,
+        proteinGrams: 23,
+        carbsGrams: 7,
+        fatGrams: 0,
+      }),
+    });
+    expect(upsertApi.status).toBe(200);
+    const upsertApiJson = (await upsertApi.json()) as { meal: { brand: string } };
+    expect(upsertApiJson.meal.brand).toBe("Fage");
+
+    // get_saved_meals matches brand
+    const mcpList = await callTool("get_saved_meals", { query: "fage" });
+    expect(mcpList.result.structuredContent.count).toBe(1);
+
+    // log_saved_meal copies brand and sets servingLabel cleanly
+    const logged = await callTool("log_saved_meal", {
+      name: "Animal Style Burger",
+      servings: 2,
+      date: "2026-12-20",
+    });
+    const loggedEntry = logged.result.structuredContent.entry as Record<string, unknown>;
+    expect(loggedEntry).toMatchObject({
+      name: "Animal Style Burger",
+      brand: "In-N-Out",
+      servingLabel: "2x 1 burger",
+    });
+
+    // edit_food clears brand & updates servingLabel on pending write
+    const pendingId = logged.result.structuredContent.id as string;
+    const edited = await callTool("edit_food", {
+      id: pendingId,
+      brand: "",
+      servingLabel: "2 burgers",
+    });
+    const editedEntry = edited.result.structuredContent.entry as Record<string, unknown>;
+    expect(editedEntry.brand).toBeUndefined();
+    expect(editedEntry.servingLabel).toBe("2 burgers");
+
+    // search_food_history groups by (name, brand), matches brand in query, and filters by brand param
+    await invoke(env, "/api/food-log/upsert", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        hcRecordId: "hc-hist-1",
+        date: "2026-12-10",
+        startTime: "2026-12-10T12:00:00Z",
+        name: "Greek Yogurt",
+        brand: "Fage",
+        servingLabel: "1 cup",
+        calories: 130,
+        proteinGrams: 23,
+        carbsGrams: 7,
+        fatGrams: 0,
+      }),
+    });
+    await invoke(env, "/api/food-log/upsert", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        hcRecordId: "hc-hist-2",
+        date: "2026-12-11",
+        startTime: "2026-12-11T12:00:00Z",
+        name: "Greek Yogurt",
+        brand: "Chobani",
+        servingLabel: "1 cup",
+        calories: 140,
+        proteinGrams: 18,
+        carbsGrams: 9,
+        fatGrams: 2,
+      }),
+    });
+
+    const histAll = await callTool("search_food_history", {
+      query: "Greek Yogurt",
+      includeRecentEntries: true,
+    });
+    expect(histAll.result.structuredContent.uniqueFoods).toBe(2);
+    expect(histAll.result.structuredContent.foods).toHaveLength(2);
+    const recent = histAll.result.structuredContent.recentEntries as Array<Record<string, unknown>>;
+    expect(recent[0]).toMatchObject({ name: "Greek Yogurt", brand: "Chobani", servingLabel: "1 cup" });
+
+    const histByQueryBrand = await callTool("search_food_history", { query: "fage" });
+    expect(histByQueryBrand.result.structuredContent.totalMatchingEntries).toBe(1);
+    expect((histByQueryBrand.result.structuredContent.foods as Array<Record<string, unknown>>)[0]).toMatchObject({
+      name: "Greek Yogurt",
+      brand: "Fage",
+    });
+
+    const histByBrandParam = await callTool("search_food_history", { brand: "chob" });
+    expect(histByBrandParam.result.structuredContent.totalMatchingEntries).toBe(1);
+    expect((histByBrandParam.result.structuredContent.foods as Array<Record<string, unknown>>)[0]).toMatchObject({
+      name: "Greek Yogurt",
+      brand: "Chobani",
+    });
+  });
+
+  it("extracts brand from History sheet (skipping ambiguous) and servingLabel from Food Log", () => {
+    const wb = XLSX.utils.book_new();
+    // Put Food Log BEFORE History to verify History is pre-parsed regardless of sheet order
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([
+        {
+          Date: "2026-12-15",
+          Time: "12:00 PM",
+          "Food Name": "Protein Bar",
+          "Serving Size": "bar",
+          "Serving Qty": 2,
+          "Serving Weight (g)": 60,
+          "Calories (kcal)": 400,
+          "Protein (g)": 40,
+          "Carbs (g)": 44,
+          "Fat (g)": 14,
+        },
+        {
+          Date: "2026-12-15",
+          Time: "01:00 PM",
+          "Food Name": "Honeycrisp Apple",
+          "Serving Size": "g",
+          "Serving Qty": 180,
+          "Serving Weight (g)": 1,
+          "Calories (kcal)": 95,
+          "Protein (g)": 0.5,
+          "Carbs (g)": 25,
+          "Fat (g)": 0.3,
+        },
+        {
+          Date: "2026-12-15",
+          Time: "03:00 PM",
+          "Food Name": "Whole Milk",
+          "Serving Size": "cup",
+          "Serving Qty": 0.5,
+          "Serving Weight (g)": 244,
+          "Calories (kcal)": 75,
+          "Protein (g)": 4,
+          "Carbs (g)": 6,
+          "Fat (g)": 4,
+        },
+      ]),
+      "Food Log",
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([
+        { "Food Name": "Protein Bar By Quest" },
+        { "Food Name": "Protein Bar By Quest" },
+        { "Food Name": "Whole Milk By Brand A" },
+        { "Food Name": "Whole Milk By Brand B" },
+        { "Food Name": "Greek Yogurt By Fage" },
+      ]),
+      "History",
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([
+        {
+          "Food Name": "Greek Yogurt",
+          "Serving Size": "cup",
+          "Serving Qty": 1,
+          "Calories (kcal)": 130,
+          "Protein (g)": 23,
+          "Carbs (g)": 7,
+          "Fat (g)": 0,
+        },
+      ]),
+      "Custom Foods",
+    );
+
+    const bytes = new Uint8Array(XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer);
+    const parsed = parseMacroFactorWorkbook(bytes, "export.xlsx");
+
+    expect(parsed.foodLogEntries).toHaveLength(3);
+    expect(parsed.foodLogEntries[0]).toMatchObject({
+      name: "Protein Bar",
+      brand: "Quest",
+      servingLabel: "2 bar",
+      weightGrams: 120,
+    });
+    expect(parsed.foodLogEntries[1]).toMatchObject({
+      name: "Honeycrisp Apple",
+      brand: null,
+      servingLabel: null,
+      weightGrams: 180,
+    });
+    expect(parsed.foodLogEntries[2]).toMatchObject({
+      name: "Whole Milk",
+      brand: null, // ambiguous in History
+      servingLabel: "0.5 cup",
+      weightGrams: 122,
+    });
+    expect(parsed.savedMeals[0]).toMatchObject({
+      name: "Greek Yogurt",
+      brand: "Fage",
     });
   });
 });

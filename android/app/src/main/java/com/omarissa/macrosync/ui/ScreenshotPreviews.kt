@@ -235,7 +235,7 @@ fun MacroSyncHomeScreenshotPreview() {
                 onOpenHelpFaq = {},
                 onOpenSettings = {},
                 onStepDate = {},
-                onEditEntry = { _, _, _, _, _, _, _ -> },
+                onEditEntry = { _, _, _, _, _, _, _, _, _, _ -> },
                 onDeleteEntry = {},
                 onLogEntryAgainToday = {},
                 onSaveEntryAsSavedMeal = {}
@@ -286,7 +286,7 @@ fun MacroSyncSavedMealsScreenshotPreview() {
                     onOpenHelpFaq = {},
                     onOpenSettings = {},
                     onStepDate = {},
-                    onEditEntry = { _, _, _, _, _, _, _ -> },
+                    onEditEntry = { _, _, _, _, _, _, _, _, _, _ -> },
                     onDeleteEntry = {},
                     onLogEntryAgainToday = {},
                     onSaveEntryAsSavedMeal = {}
@@ -330,7 +330,7 @@ fun MacroSyncSavedMealsScreenshotPreview() {
                         isLogging = false,
                         onRetryLoadSavedMeals = {},
                         onLogSavedMeal = { _, _, _ -> },
-                        onLogCustomMeal = { _, _, _, _, _, _, _ -> },
+                        onLogCustomMeal = { _, _, _, _, _, _, _, _, _ -> },
                         initialSelectedTab = 1,
                         initialSelectedMealId = "preview-meal-2",
                         initialPortionUnit = "g",

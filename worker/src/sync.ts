@@ -2,6 +2,7 @@ import { sha256Hex } from "./crypto";
 import {
   applyTargetOverrides,
   batchInChunks,
+  filterPreferredNutritionRowsForDate,
   formatSavedMeal,
   getEffectiveFiberGoal,
   getSyncQueueStatus,
@@ -13,6 +14,7 @@ import { isEmailAllowed, isFastSyncEmail } from "./google_auth";
 import { BodyTooLargeError, corsPreflight, jsonResponse, readTextWithLimit } from "./http";
 import { logInfo, logWarn } from "./log";
 import {
+  addDays,
   formatDateInTimezone,
   getDayOfWeekMon0,
   getUserTimezone,
@@ -23,6 +25,7 @@ import type {
   DailyTargetRow,
   DeviceAuthContext,
   ExpenditureRow,
+  NutritionEntryRow,
   PendingDeleteNutritionPayload,
   PendingNutritionPayload,
   PendingUpdateNutritionPayload,
@@ -126,6 +129,24 @@ function isFiniteNumber(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v);
 }
 
+function round1(n: number): number {
+  return Math.round(n * 10) / 10;
+}
+
+function sanitizeOptionalLabel(val: unknown, maxLen = 120): string | null {
+  if (typeof val !== "string") return null;
+  const trimmed = val.trim();
+  return trimmed ? trimmed.slice(0, maxLen) : null;
+}
+
+function daysBetweenInclusive(startDate: string, endDate: string): number {
+  const [sy, sm, sd] = startDate.split("-").map(Number);
+  const [ey, em, ed] = endDate.split("-").map(Number);
+  const startMs = Date.UTC(sy!, sm! - 1, sd!);
+  const endMs = Date.UTC(ey!, em! - 1, ed!);
+  return Math.round((endMs - startMs) / 86_400_000) + 1;
+}
+
 export async function handleHealthConnectSync(request: Request, env: Env): Promise<Response> {
   if (request.method === "OPTIONS") return corsPreflight();
   if (request.method !== "POST") return jsonResponse({ ok: false, error: "POST required." }, 405);
@@ -197,16 +218,24 @@ export async function handleHealthConnectSync(request: Request, env: Env): Promi
       const sugarGrams = isFiniteNumber(item.sugarGrams) ? item.sugarGrams : null;
       const normalizedName =
         typeof item.name === "string" && item.name.trim() ? item.name.trim() : "Food Entry";
+      const brand = sanitizeOptionalLabel(item.brand);
+      const servingLabel = sanitizeOptionalLabel(item.servingLabel);
       statements.push(
         env.DB.prepare(
           `INSERT INTO nutrition_entries
-            (user_id, id, date, start_time, end_time, name, meal_type, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, saturated_fat_g, sugar_g, source_app, deleted, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            (user_id, id, date, start_time, end_time, name, brand, serving_label, meal_type, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, saturated_fat_g, sugar_g, source_app, deleted, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
            ON CONFLICT(user_id, id) DO UPDATE SET
             date = excluded.date,
             start_time = excluded.start_time,
             end_time = excluded.end_time,
-            name = excluded.name,
+            name = CASE
+              WHEN excluded.brand IS NOT NULL OR excluded.serving_label IS NOT NULL OR excluded.weight_g IS NOT NULL THEN excluded.name
+              WHEN nutrition_entries.brand IS NOT NULL OR nutrition_entries.serving_label IS NOT NULL OR nutrition_entries.weight_g IS NOT NULL THEN nutrition_entries.name
+              ELSE excluded.name
+            END,
+            brand = COALESCE(excluded.brand, nutrition_entries.brand),
+            serving_label = COALESCE(excluded.serving_label, nutrition_entries.serving_label),
             meal_type = excluded.meal_type,
             calories = excluded.calories,
             protein_g = excluded.protein_g,
@@ -227,6 +256,8 @@ export async function handleHealthConnectSync(request: Request, env: Env): Promi
           item.startTime.trim(),
           typeof item.endTime === "string" && item.endTime.trim() ? item.endTime.trim() : null,
           normalizedName,
+          brand,
+          servingLabel,
           typeof item.mealType === "string" && item.mealType.trim() ? item.mealType.trim() : null,
           item.calories,
           item.proteinGrams,
@@ -505,6 +536,8 @@ export async function handleSyncAck(request: Request, env: Env): Promise<Respons
                 typeof payload.name === "string" && payload.name.trim()
                   ? payload.name.trim()
                   : "Food Entry";
+              const brand = sanitizeOptionalLabel(payload.brand);
+              const servingLabel = sanitizeOptionalLabel(payload.servingLabel);
               const fiber = isFiniteNumber(payload.fiberGrams) ? payload.fiberGrams : 0;
               const weightGrams =
                 isFiniteNumber(payload.weightGrams) && payload.weightGrams > 0
@@ -518,15 +551,22 @@ export async function handleSyncAck(request: Request, env: Env): Promise<Respons
               statements.push(
                 env.DB.prepare(
                   `INSERT INTO nutrition_entries
-                    (user_id, id, date, start_time, end_time, name, meal_type, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, saturated_fat_g, sugar_g, source_app, deleted, updated_at)
-                   VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'macro-sync-pending', 0, ?)
-                   ON CONFLICT(user_id, id) DO NOTHING`,
+                    (user_id, id, date, start_time, end_time, name, brand, serving_label, meal_type, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, saturated_fat_g, sugar_g, source_app, deleted, updated_at)
+                   VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'macro-sync-pending', 0, ?)
+                   ON CONFLICT(user_id, id) DO UPDATE SET
+                    name = excluded.name,
+                    brand = COALESCE(excluded.brand, nutrition_entries.brand),
+                    serving_label = COALESCE(excluded.serving_label, nutrition_entries.serving_label),
+                    weight_g = COALESCE(excluded.weight_g, nutrition_entries.weight_g),
+                    updated_at = excluded.updated_at`,
                 ).bind(
                   userId,
                   hcRecordId,
                   payload.date,
                   payload.startTime.trim(),
                   normalizedName,
+                  brand,
+                  servingLabel,
                   typeof payload.mealType === "string" && payload.mealType.trim()
                     ? payload.mealType.trim()
                     : null,
@@ -608,6 +648,8 @@ export async function handleSyncAck(request: Request, env: Env): Promise<Respons
                   typeof payload.name === "string" && payload.name.trim()
                     ? payload.name.trim()
                     : "Food Entry";
+                const brand = sanitizeOptionalLabel(payload.brand);
+                const servingLabel = sanitizeOptionalLabel(payload.servingLabel);
                 const fiber = isFiniteNumber(payload.fiberGrams) ? payload.fiberGrams : 0;
                 const weightGrams =
                   isFiniteNumber(payload.weightGrams) && payload.weightGrams > 0
@@ -625,9 +667,14 @@ export async function handleSyncAck(request: Request, env: Env): Promise<Respons
                 statements.push(
                   env.DB.prepare(
                     `INSERT INTO nutrition_entries
-                      (user_id, id, date, start_time, end_time, name, meal_type, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, saturated_fat_g, sugar_g, source_app, deleted, updated_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'macro-sync-pending', 0, ?)
-                     ON CONFLICT(user_id, id) DO NOTHING`,
+                      (user_id, id, date, start_time, end_time, name, brand, serving_label, meal_type, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, saturated_fat_g, sugar_g, source_app, deleted, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'macro-sync-pending', 0, ?)
+                     ON CONFLICT(user_id, id) DO UPDATE SET
+                      name = excluded.name,
+                      brand = COALESCE(excluded.brand, nutrition_entries.brand),
+                      serving_label = COALESCE(excluded.serving_label, nutrition_entries.serving_label),
+                      weight_g = COALESCE(excluded.weight_g, nutrition_entries.weight_g),
+                      updated_at = excluded.updated_at`,
                   ).bind(
                     userId,
                     hcRecordId,
@@ -635,6 +682,8 @@ export async function handleSyncAck(request: Request, env: Env): Promise<Respons
                     payload.startTime.trim(),
                     endTime,
                     normalizedName,
+                    brand,
+                    servingLabel,
                     typeof payload.mealType === "string" && payload.mealType.trim()
                       ? payload.mealType.trim()
                       : null,
@@ -1019,6 +1068,7 @@ export async function handleGetSavedMeals(request: Request, env: Env): Promise<R
     rows = rows.filter(
       (r) =>
         r.name.toLowerCase().includes(rawQuery) ||
+        (r.brand !== null && r.brand.toLowerCase().includes(rawQuery)) ||
         (r.notes !== null && r.notes.toLowerCase().includes(rawQuery)),
     );
   }
@@ -1070,6 +1120,7 @@ export async function handleUpsertSavedMeal(request: Request, env: Env): Promise
     return jsonResponse({ ok: false, error: "Macros must be non-negative finite numbers." }, 400);
   }
 
+  const brand = sanitizeOptionalLabel(body.brand, 120);
   const servingLabel =
     typeof body.servingLabel === "string" && body.servingLabel.trim()
       ? body.servingLabel.trim().slice(0, 120)
@@ -1097,10 +1148,11 @@ export async function handleUpsertSavedMeal(request: Request, env: Env): Promise
   const nowIso = new Date().toISOString();
   await env.DB.prepare(
     `INSERT INTO saved_meals
-      (user_id, id, name, serving_label, serving_weight_g, calories, protein_g, carbs_g, fat_g, fiber_g, sodium_mg, saturated_fat_g, sugar_g, source, notes, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'manual', ?, ?, ?)
+      (user_id, id, name, brand, serving_label, serving_weight_g, calories, protein_g, carbs_g, fat_g, fiber_g, sodium_mg, saturated_fat_g, sugar_g, source, notes, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'manual', ?, ?, ?)
      ON CONFLICT(user_id, id) DO UPDATE SET
       name = excluded.name,
+      brand = excluded.brand,
       serving_label = excluded.serving_label,
       serving_weight_g = excluded.serving_weight_g,
       calories = excluded.calories,
@@ -1115,6 +1167,7 @@ export async function handleUpsertSavedMeal(request: Request, env: Env): Promise
       userId,
       mealId,
       name,
+      brand,
       servingLabel,
       servingWeightGrams,
       Math.round(calories * 10) / 10,
@@ -1167,4 +1220,360 @@ export async function handleDeleteSavedMeal(
   const deleted = Number(res.meta?.changes ?? 0) > 0;
   logInfo("device_saved_meal_deleted", { userId, id: trimmedId, deleted });
   return jsonResponse({ ok: true, deleted, id: trimmedId });
+}
+
+export async function handleGetFoodLog(request: Request, env: Env): Promise<Response> {
+  if (request.method === "OPTIONS") return corsPreflight();
+  if (request.method !== "GET") return jsonResponse({ ok: false, error: "GET required." }, 405);
+
+  const authRes = await verifyDeviceBearer(request, env);
+  if (!authRes.ok) return authRes.response;
+  const { userId } = authRes.auth;
+
+  const timezone = await getUserTimezone(env.DB, env, userId);
+  const todayDate = formatDateInTimezone(new Date(), timezone);
+  const url = new URL(request.url);
+
+  const rawDate = url.searchParams.get("date")?.trim() ?? "";
+  const rawStartDate = url.searchParams.get("startDate")?.trim() ?? "";
+  const rawEndDate = url.searchParams.get("endDate")?.trim() ?? "";
+  const rawDays = url.searchParams.get("days")?.trim() ?? "";
+
+  let startDate: string;
+  let endDate: string;
+
+  if (rawDate) {
+    if (!isValidDateString(rawDate)) {
+      return jsonResponse({ ok: false, error: "date must be a valid YYYY-MM-DD string." }, 400);
+    }
+    startDate = rawDate;
+    endDate = rawDate;
+  } else if (rawStartDate || rawEndDate) {
+    if (!isValidDateString(rawStartDate) || !isValidDateString(rawEndDate)) {
+      return jsonResponse(
+        { ok: false, error: "startDate and endDate must both be valid YYYY-MM-DD strings." },
+        400,
+      );
+    }
+    if (rawStartDate > rawEndDate) {
+      return jsonResponse({ ok: false, error: "startDate must be on or before endDate." }, 400);
+    }
+    if (daysBetweenInclusive(rawStartDate, rawEndDate) > 31) {
+      return jsonResponse({ ok: false, error: "Date range cannot exceed 31 days." }, 400);
+    }
+    startDate = rawStartDate;
+    endDate = rawEndDate;
+  } else {
+    let days = 7;
+    if (rawDays) {
+      const parsed = Number(rawDays);
+      if (!Number.isFinite(parsed)) {
+        return jsonResponse({ ok: false, error: "days must be a valid number." }, 400);
+      }
+      days = Math.min(31, Math.max(1, Math.floor(parsed)));
+    }
+    endDate = todayDate;
+    startDate = addDays(endDate, -(days - 1));
+  }
+
+  const [syncedRes, pendingRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT * FROM nutrition_entries
+       WHERE user_id = ? AND deleted = 0 AND date >= ? AND date <= ?
+       ORDER BY date ASC, start_time ASC`,
+    )
+      .bind(userId, startDate, endDate)
+      .all<NutritionEntryRow>(),
+    env.DB.prepare(
+      `SELECT id, payload_json, hc_record_id
+       FROM pending_writes
+       WHERE user_id = ?
+         AND status = 'pending'
+         AND kind = 'nutrition'
+         AND (hc_record_id IS NULL OR hc_record_id NOT IN (SELECT id FROM nutrition_entries WHERE user_id = ? AND deleted = 0))
+       ORDER BY created_at ASC`,
+    )
+      .bind(userId, userId)
+      .all<Pick<PendingWriteRow, "id" | "payload_json" | "hc_record_id">>(),
+  ]);
+
+  const byDate = new Map<string, NutritionEntryRow[]>();
+  for (const row of syncedRes.results ?? []) {
+    const list = byDate.get(row.date);
+    if (list) {
+      list.push(row);
+    } else {
+      byDate.set(row.date, [row]);
+    }
+  }
+
+  const entries: Array<{
+    id: string;
+    date: string;
+    startTime: string;
+    endTime: string | null;
+    name: string;
+    brand: string | null;
+    servingLabel: string | null;
+    weightGrams: number | null;
+    mealType: string | null;
+    calories: number;
+    proteinGrams: number;
+    carbsGrams: number;
+    fatGrams: number;
+    fiberGrams: number;
+    sodiumMg: number | null;
+    saturatedFatGrams: number | null;
+    sugarGrams: number | null;
+    sourceApp: string | null;
+    isPending: boolean;
+  }> = [];
+
+  const syncedIds = new Set<string>();
+  const sortedDates = Array.from(byDate.keys()).sort((a, b) => a.localeCompare(b));
+  for (const dateStr of sortedDates) {
+    const preferred = filterPreferredNutritionRowsForDate(byDate.get(dateStr)!);
+    for (const row of preferred) {
+      syncedIds.add(row.id);
+      entries.push({
+        id: row.id,
+        date: row.date,
+        startTime: row.start_time,
+        endTime: row.end_time ?? null,
+        name: row.name,
+        brand: row.brand ?? null,
+        servingLabel: row.serving_label ?? null,
+        weightGrams: row.weight_g !== null && row.weight_g !== undefined ? round1(row.weight_g) : null,
+        mealType: row.meal_type ?? null,
+        calories: round1(row.calories),
+        proteinGrams: round1(row.protein_g),
+        carbsGrams: round1(row.carbs_g),
+        fatGrams: round1(row.fat_g),
+        fiberGrams: round1(row.fiber_g ?? 0),
+        sodiumMg: row.sodium_mg !== null && row.sodium_mg !== undefined ? round1(row.sodium_mg) : null,
+        saturatedFatGrams:
+          row.saturated_fat_g !== null && row.saturated_fat_g !== undefined
+            ? round1(row.saturated_fat_g)
+            : null,
+        sugarGrams: row.sugar_g !== null && row.sugar_g !== undefined ? round1(row.sugar_g) : null,
+        sourceApp: row.source_app ?? null,
+        isPending: false,
+      });
+    }
+  }
+
+  for (const p of pendingRes.results ?? []) {
+    if (p.hc_record_id && syncedIds.has(p.hc_record_id)) {
+      continue;
+    }
+    try {
+      const payload = JSON.parse(p.payload_json) as PendingNutritionPayload;
+      if (
+        typeof payload.date !== "string" ||
+        payload.date < startDate ||
+        payload.date > endDate
+      ) {
+        continue;
+      }
+      entries.push({
+        id: p.id,
+        date: payload.date,
+        startTime:
+          typeof payload.startTime === "string" && payload.startTime.trim()
+            ? payload.startTime.trim()
+            : `${payload.date}T00:00:00Z`,
+        endTime: null,
+        name:
+          typeof payload.name === "string" && payload.name.trim()
+            ? payload.name.trim()
+            : "Food Entry",
+        brand: sanitizeOptionalLabel(payload.brand),
+        servingLabel: sanitizeOptionalLabel(payload.servingLabel),
+        weightGrams:
+          isFiniteNumber(payload.weightGrams) && payload.weightGrams > 0
+            ? round1(payload.weightGrams)
+            : null,
+        mealType:
+          typeof payload.mealType === "string" && payload.mealType.trim()
+            ? payload.mealType.trim()
+            : null,
+        calories: round1(isFiniteNumber(payload.calories) ? payload.calories : 0),
+        proteinGrams: round1(isFiniteNumber(payload.proteinGrams) ? payload.proteinGrams : 0),
+        carbsGrams: round1(isFiniteNumber(payload.carbsGrams) ? payload.carbsGrams : 0),
+        fatGrams: round1(isFiniteNumber(payload.fatGrams) ? payload.fatGrams : 0),
+        fiberGrams: round1(isFiniteNumber(payload.fiberGrams) ? payload.fiberGrams : 0),
+        sodiumMg: isFiniteNumber(payload.sodiumMg) ? round1(payload.sodiumMg) : null,
+        saturatedFatGrams: isFiniteNumber(payload.saturatedFatGrams)
+          ? round1(payload.saturatedFatGrams)
+          : null,
+        sugarGrams: isFiniteNumber(payload.sugarGrams) ? round1(payload.sugarGrams) : null,
+        sourceApp: "gemini-pending",
+        isPending: true,
+      });
+    } catch {
+      // skip malformed pending payload
+    }
+  }
+
+  entries.sort((a, b) => a.date.localeCompare(b.date) || a.startTime.localeCompare(b.startTime));
+
+  return jsonResponse({
+    ok: true,
+    startDate,
+    endDate,
+    timezone,
+    entries,
+  });
+}
+
+export async function handleUpsertFoodLogEntry(request: Request, env: Env): Promise<Response> {
+  if (request.method === "OPTIONS") return corsPreflight();
+  if (request.method !== "POST") return jsonResponse({ ok: false, error: "POST required." }, 405);
+
+  const authRes = await verifyDeviceBearer(request, env);
+  if (!authRes.ok) return authRes.response;
+  const { userId } = authRes.auth;
+
+  let body: Record<string, unknown>;
+  try {
+    const raw = await readTextWithLimit(request, 64 * 1024);
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return jsonResponse({ ok: false, error: "Expected JSON object." }, 400);
+    }
+    body = parsed as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) {
+      return jsonResponse({ ok: false, error: "Payload too large." }, 413);
+    }
+    return jsonResponse({ ok: false, error: "Invalid JSON body." }, 400);
+  }
+
+  const hcRecordId = typeof body.hcRecordId === "string" ? body.hcRecordId.trim() : "";
+  if (!hcRecordId || hcRecordId.length > 200) {
+    return jsonResponse({ ok: false, error: "hcRecordId is required (1-200 chars)." }, 400);
+  }
+  const date = typeof body.date === "string" ? body.date.trim() : "";
+  if (!isValidDateString(date)) {
+    return jsonResponse({ ok: false, error: "date must be a valid YYYY-MM-DD string." }, 400);
+  }
+  const startTime = typeof body.startTime === "string" ? body.startTime.trim() : "";
+  if (!startTime) {
+    return jsonResponse({ ok: false, error: "startTime is required." }, 400);
+  }
+
+  const calories = body.calories;
+  const proteinGrams = body.proteinGrams;
+  const carbsGrams = body.carbsGrams;
+  const fatGrams = body.fatGrams;
+  if (
+    !isFiniteNumber(calories) || calories < 0 ||
+    !isFiniteNumber(proteinGrams) || proteinGrams < 0 ||
+    !isFiniteNumber(carbsGrams) || carbsGrams < 0 ||
+    !isFiniteNumber(fatGrams) || fatGrams < 0
+  ) {
+    return jsonResponse(
+      { ok: false, error: "calories, proteinGrams, carbsGrams, and fatGrams must be non-negative finite numbers." },
+      400,
+    );
+  }
+
+  const replacedHcRecordId =
+    typeof body.replacedHcRecordId === "string" && body.replacedHcRecordId.trim()
+      ? body.replacedHcRecordId.trim()
+      : null;
+  const endTime =
+    typeof body.endTime === "string" && body.endTime.trim() ? body.endTime.trim() : null;
+  const name =
+    typeof body.name === "string" && body.name.trim()
+      ? body.name.trim().slice(0, 200)
+      : "Food Entry";
+  const brand = sanitizeOptionalLabel(body.brand, 120);
+  const servingLabel = sanitizeOptionalLabel(body.servingLabel, 120);
+  const weightGrams =
+    isFiniteNumber(body.weightGrams) && body.weightGrams > 0 ? round1(body.weightGrams) : null;
+  const mealType =
+    typeof body.mealType === "string" && body.mealType.trim() ? body.mealType.trim() : null;
+  const fiberGrams =
+    isFiniteNumber(body.fiberGrams) && body.fiberGrams >= 0 ? round1(body.fiberGrams) : 0;
+  const sodiumMg =
+    isFiniteNumber(body.sodiumMg) && body.sodiumMg >= 0 ? round1(body.sodiumMg) : null;
+  const saturatedFatGrams =
+    isFiniteNumber(body.saturatedFatGrams) && body.saturatedFatGrams >= 0
+      ? round1(body.saturatedFatGrams)
+      : null;
+  const sugarGrams =
+    isFiniteNumber(body.sugarGrams) && body.sugarGrams >= 0 ? round1(body.sugarGrams) : null;
+  const sourceApp =
+    typeof body.sourceApp === "string" && body.sourceApp.trim() ? body.sourceApp.trim() : null;
+
+  const nowIso = new Date().toISOString();
+  const statements: D1PreparedStatement[] = [];
+
+  if (replacedHcRecordId && replacedHcRecordId !== hcRecordId) {
+    statements.push(
+      env.DB.prepare(
+        "UPDATE nutrition_entries SET deleted = 1, updated_at = ? WHERE user_id = ? AND id = ?",
+      ).bind(nowIso, userId, replacedHcRecordId),
+    );
+  }
+
+  statements.push(
+    env.DB.prepare(
+      `INSERT INTO nutrition_entries
+        (user_id, id, date, start_time, end_time, name, brand, serving_label, meal_type, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, saturated_fat_g, sugar_g, source_app, deleted, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+       ON CONFLICT(user_id, id) DO UPDATE SET
+        date = excluded.date,
+        start_time = excluded.start_time,
+        end_time = excluded.end_time,
+        name = excluded.name,
+        brand = excluded.brand,
+        serving_label = excluded.serving_label,
+        meal_type = excluded.meal_type,
+        calories = excluded.calories,
+        protein_g = excluded.protein_g,
+        carbs_g = excluded.carbs_g,
+        fat_g = excluded.fat_g,
+        fiber_g = excluded.fiber_g,
+        weight_g = excluded.weight_g,
+        sodium_mg = excluded.sodium_mg,
+        saturated_fat_g = excluded.saturated_fat_g,
+        sugar_g = excluded.sugar_g,
+        source_app = excluded.source_app,
+        deleted = 0,
+        updated_at = excluded.updated_at`,
+    ).bind(
+      userId,
+      hcRecordId,
+      date,
+      startTime,
+      endTime,
+      name,
+      brand,
+      servingLabel,
+      mealType,
+      round1(calories),
+      round1(proteinGrams),
+      round1(carbsGrams),
+      round1(fatGrams),
+      fiberGrams,
+      weightGrams,
+      sodiumMg,
+      saturatedFatGrams,
+      sugarGrams,
+      sourceApp,
+      nowIso,
+    ),
+  );
+
+  await env.DB.batch(statements);
+  logInfo("device_food_log_upserted", {
+    userId,
+    id: hcRecordId,
+    replacedHcRecordId,
+    date,
+  });
+
+  return jsonResponse({ ok: true, id: hcRecordId });
 }

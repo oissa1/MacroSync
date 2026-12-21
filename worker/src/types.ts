@@ -4,6 +4,8 @@ export interface NutritionEntryRow {
   start_time: string;
   end_time: string | null;
   name: string;
+  brand: string | null;
+  serving_label: string | null;
   meal_type: string | null;
   calories: number;
   protein_g: number;
@@ -25,6 +27,8 @@ export interface SyncNutritionItem {
   startTime: string;
   endTime?: string;
   name?: string | null;
+  brand?: string | null;
+  servingLabel?: string | null;
   mealType?: string;
   calories: number;
   proteinGrams: number;
@@ -42,6 +46,7 @@ export interface SavedMealRow {
   user_id: string;
   id: string;
   name: string;
+  brand: string | null;
   serving_label: string | null;
   serving_weight_g: number | null;
   calories: number;
@@ -140,6 +145,8 @@ export interface PendingWriteRow {
 
 export interface PendingNutritionPayload {
   name: string;
+  brand?: string | null;
+  servingLabel?: string | null;
   calories: number;
   proteinGrams: number;
   carbsGrams: number;
@@ -164,6 +171,8 @@ export interface PendingUpdateNutritionPayload {
   startTime: string;
   endTime?: string;
   name: string;
+  brand?: string | null;
+  servingLabel?: string | null;
   mealType?: string;
   calories: number;
   proteinGrams: number;

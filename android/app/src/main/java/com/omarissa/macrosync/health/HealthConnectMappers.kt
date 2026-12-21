@@ -24,6 +24,7 @@ object HealthConnectMappers {
     private val DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ISO_LOCAL_DATE
     private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("h:mm a", Locale.US)
     private val STEPPER_DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d", Locale.US)
+    private val STEPPER_DATE_YEAR_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d, yyyy", Locale.US)
 
     fun mealTypeToString(mealType: Int): String = when (mealType) {
         MealType.MEAL_TYPE_BREAKFAST -> "breakfast"
@@ -54,7 +55,9 @@ object HealthConnectMappers {
         if (trimmed.isEmpty()) return "Unknown"
         val lower = trimmed.lowercase(Locale.US)
         return when {
-            lower == TodayFoodEntry.MACROSYNC_PACKAGE -> "MacroSync"
+            lower == TodayFoodEntry.MACROSYNC_PACKAGE ||
+                lower == TodayFoodEntry.GEMINI_PENDING_SOURCE ||
+                lower == TodayFoodEntry.MACROSYNC_PENDING_SOURCE -> "MacroSync"
             lower == "com.sbs.diet" || lower.contains("macrofactor") -> "MacroFactor"
             lower.contains("myfitnesspal") -> "MyFitnessPal"
             lower.contains("cronometer") -> "Cronometer"
@@ -74,7 +77,14 @@ object HealthConnectMappers {
         return when (dayOffset) {
             0 -> "Today"
             -1 -> "Yesterday"
-            else -> today.plusDays(dayOffset.toLong()).format(STEPPER_DATE_FORMATTER)
+            else -> {
+                val target = today.plusDays(dayOffset.toLong())
+                if (target.year != today.year) {
+                    target.format(STEPPER_DATE_YEAR_FORMATTER)
+                } else {
+                    target.format(STEPPER_DATE_FORMATTER)
+                }
+            }
         }
     }
 
@@ -200,6 +210,9 @@ object HealthConnectMappers {
         return pendingNutritionToRecord(
             payload = PendingNutritionPayload(
                 name = payload.name,
+                brand = payload.brand,
+                servingLabel = payload.servingLabel,
+                weightGrams = payload.weightGrams,
                 mealType = payload.mealType,
                 calories = payload.calories,
                 proteinGrams = payload.proteinGrams,

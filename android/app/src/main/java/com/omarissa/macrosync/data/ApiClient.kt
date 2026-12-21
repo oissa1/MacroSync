@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
@@ -11,6 +12,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.time.ZoneId
 import java.util.concurrent.TimeUnit
 
 class HttpException(
@@ -236,7 +238,55 @@ class ApiClient(
         mealRequest: UpsertSavedMealRequest
     ): Unit = withContext(Dispatchers.IO) {
         val endpoint = "${SettingsStore.normalizeServerUrl(serverUrl)}/api/saved-meals"
-        val bodyJson = AppJson.encodeToString(UpsertSavedMealRequest.serializer(), mealRequest)
+        val bodyJson = ExplicitNullsJson.encodeToString(UpsertSavedMealRequest.serializer(), mealRequest)
+        val request = Request.Builder()
+            .url(endpoint)
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "application/json")
+            .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        executeAndReadBody(request) { Unit }
+    }
+
+    suspend fun fetchFoodLog(
+        serverUrl: String,
+        token: String,
+        date: String? = null,
+        startDate: String? = null,
+        endDate: String? = null,
+        days: Int? = null,
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): Map<String, List<TodayFoodEntry>> = withContext(Dispatchers.IO) {
+        val baseUrl = "${SettingsStore.normalizeServerUrl(serverUrl)}/api/food-log"
+        val urlBuilder = baseUrl.toHttpUrl().newBuilder()
+        when {
+            !date.isNullOrBlank() -> urlBuilder.addQueryParameter("date", date.trim())
+            !startDate.isNullOrBlank() && !endDate.isNullOrBlank() -> {
+                urlBuilder.addQueryParameter("startDate", startDate.trim())
+                urlBuilder.addQueryParameter("endDate", endDate.trim())
+            }
+            days != null -> urlBuilder.addQueryParameter("days", days.coerceIn(1, 31).toString())
+        }
+        val request = Request.Builder()
+            .url(urlBuilder.build())
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "application/json")
+            .get()
+            .build()
+
+        executeAndReadBody(request) { responseBody ->
+            FlexibleParsers.parseFoodLogEntries(responseBody, zoneId)
+        }
+    }
+
+    suspend fun upsertFoodLogEntry(
+        serverUrl: String,
+        token: String,
+        requestPayload: UpsertFoodLogRequest
+    ): Unit = withContext(Dispatchers.IO) {
+        val endpoint = "${SettingsStore.normalizeServerUrl(serverUrl)}/api/food-log/upsert"
+        val bodyJson = ExplicitNullsJson.encodeToString(UpsertFoodLogRequest.serializer(), requestPayload)
         val request = Request.Builder()
             .url(endpoint)
             .header("Authorization", "Bearer $token")

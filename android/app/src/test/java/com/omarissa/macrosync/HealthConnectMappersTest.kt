@@ -216,6 +216,8 @@ class HealthConnectMappersTest {
     @Test
     fun formatSourceAppLabel_mapsKnownAndUnknownPackages() {
         assertEquals("MacroSync", HealthConnectMappers.formatSourceAppLabel("com.omarissa.macrosync"))
+        assertEquals("MacroSync", HealthConnectMappers.formatSourceAppLabel("gemini-pending"))
+        assertEquals("MacroSync", HealthConnectMappers.formatSourceAppLabel("macro-sync-pending"))
         assertEquals("MacroFactor", HealthConnectMappers.formatSourceAppLabel("com.sbs.diet"))
         assertEquals("MacroFactor", HealthConnectMappers.formatSourceAppLabel("com.example.macrofactor"))
         assertEquals("MyFitnessPal", HealthConnectMappers.formatSourceAppLabel("com.myfitnesspal.android"))
@@ -304,6 +306,7 @@ class HealthConnectMappersTest {
         assertEquals("Yesterday", HealthConnectMappers.formatDayStepperLabel(-1, today))
         assertEquals("Mon, Nov 30", HealthConnectMappers.formatDayStepperLabel(-2, today))
         assertEquals("Thu, Nov 26", HealthConnectMappers.formatDayStepperLabel(-6, today))
+        assertEquals("Wed, Dec 31, 2025", HealthConnectMappers.formatDayStepperLabel(-2, LocalDate.of(2026, 1, 2)))
     }
 
     @Test
