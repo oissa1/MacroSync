@@ -122,6 +122,14 @@ function parseTimeCell(val: unknown): string | null {
   return null;
 }
 
+function isSaturatedFatHeader(norm: string): boolean {
+  return (
+    norm.includes("saturated fat") &&
+    !norm.includes("unsaturated") &&
+    !norm.includes("target")
+  );
+}
+
 function findColumn(headers: string[], predicates: Array<(norm: string) => boolean>): string | null {
   for (const pred of predicates) {
     for (const h of headers) {
@@ -239,10 +247,42 @@ export interface MacroFactorImportSummary {
   savedMeals: ParsedSavedMeal[];
 }
 
+function looksLikeUtf8Csv(bytes: Uint8Array): boolean {
+  if (bytes.byteLength === 0) return false;
+  // ZIP (xlsx/xlsm) signature: PK\x03\x04
+  if (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    bytes[2] === 0x03 &&
+    bytes[3] === 0x04
+  ) {
+    return false;
+  }
+  // OLE2 compound file (legacy .xls) signature: D0 CF 11 E0
+  if (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0xd0 &&
+    bytes[1] === 0xcf &&
+    bytes[2] === 0x11 &&
+    bytes[3] === 0xe0
+  ) {
+    return false;
+  }
+  const sample = new TextDecoder("utf-8").decode(bytes.subarray(0, Math.min(bytes.byteLength, 1024)));
+  const cleaned = sample.startsWith("\uFEFF") ? sample.slice(1) : sample;
+  const firstLine = cleaned.split(/\r?\n/).find((line) => line.trim().length > 0);
+  return Boolean(firstLine && firstLine.includes(","));
+}
+
 export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): MacroFactorImportSummary {
-  const isCsv = (filename ?? "").toLowerCase().endsWith(".csv");
+  const isCsv = (filename ?? "").toLowerCase().endsWith(".csv") || looksLikeUtf8Csv(bytes);
   const workbook = isCsv
-    ? XLSX.read(new TextDecoder("utf-8").decode(bytes), { type: "string", cellDates: false })
+    ? XLSX.read(new TextDecoder("utf-8").decode(bytes).replace(/^\uFEFF/, ""), {
+        type: "string",
+        raw: true,
+        cellDates: false,
+      })
     : XLSX.read(bytes, { type: "array", cellDates: false });
 
   const sheetsFound = [...workbook.SheetNames];
@@ -300,32 +340,52 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
     if (headers.length === 0) continue;
 
     // 00. Item-level Food Log sheet -> nutrition_entries (mf-xlsx-food-YYYY-MM-DD-XXXX)
-    if (sheetNorm === "food log" || sheetNorm.includes("food log")) {
-      const flDateCol = findColumn(headers, [(h) => h === "date", (h) => h.startsWith("date ")]);
+    // Match by sheet name OR by column signature so standalone Food Log .csv exports ("Sheet1") parse accurately.
+    const isExcludedFromFoodLog =
+      sheetNorm.includes("recipe") ||
+      sheetNorm.includes("custom food") ||
+      sheetNorm.includes("weight goal") ||
+      sheetNorm.includes("note") ||
+      sheetNorm.includes("program");
+    const isNamedFoodLog =
+      sheetNorm === "food log" || (sheetNorm.includes("food log") && !sheetNorm.includes("note"));
+    const flDateCol = !isExcludedFromFoodLog
+      ? findColumn(headers, [(h) => h === "date", (h) => h.startsWith("date ")])
+      : null;
+    const flNameCol = !isExcludedFromFoodLog
+      ? findColumn(headers, [
+          (h) => h === "food name",
+          (h) => h.includes("food") && h.includes("name"),
+          (h) => h === "food",
+          (h) => isNamedFoodLog && h === "name",
+        ])
+      : null;
+    const flCalCol = !isExcludedFromFoodLog
+      ? findColumn(headers, [
+          (h) =>
+            h === "calories" ||
+            h === "calories kcal" ||
+            h === "kcal" ||
+            h === "energy" ||
+            h === "energy kcal",
+          (h) =>
+            h.includes("calorie") &&
+            !h.includes("target") &&
+            !h.includes("expenditure") &&
+            !h.includes("average") &&
+            !h.includes("goal") &&
+            !h.includes("deficit") &&
+            !h.includes("surplus"),
+        ])
+      : null;
+
+    if (!isExcludedFromFoodLog && (isNamedFoodLog || (flDateCol && flNameCol && flCalCol))) {
       const flTimeCol = findColumn(headers, [(h) => h === "time", (h) => h.startsWith("time ")]);
-      const flNameCol = findColumn(headers, [
-        (h) => h === "food name" || h === "name",
-        (h) => h.includes("food") && h.includes("name"),
-        (h) => h === "food",
+      const flQtyCol = findColumn(headers, [
+        (h) => h === "serving qty" || h === "qty" || h === "quantity" || h.includes("serving qty"),
       ]);
       const flWeightCol = findColumn(headers, [
         (h) => h.includes("serving weight") || h === "weight g" || h === "weight",
-      ]);
-      const flCalCol = findColumn(headers, [
-        (h) =>
-          h === "calories" ||
-          h === "calories kcal" ||
-          h === "kcal" ||
-          h === "energy" ||
-          h === "energy kcal",
-        (h) =>
-          h.includes("calorie") &&
-          !h.includes("target") &&
-          !h.includes("expenditure") &&
-          !h.includes("average") &&
-          !h.includes("goal") &&
-          !h.includes("deficit") &&
-          !h.includes("surplus"),
       ]);
       const flProCol = findColumn(headers, [
         (h) => h === "protein" || h === "protein g",
@@ -375,9 +435,7 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
       const flSodiumCol = findColumn(headers, [
         (h) => h.includes("sodium") && !h.includes("target"),
       ]);
-      const flSatFatCol = findColumn(headers, [
-        (h) => h.includes("saturated fat") && !h.includes("target"),
-      ]);
+      const flSatFatCol = findColumn(headers, [isSaturatedFatHeader]);
       const flSugarCol = findColumn(headers, [
         (h) => h.includes("sugar") && !h.includes("target") && !h.includes("alcohol"),
       ]);
@@ -401,7 +459,12 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
             continue;
           }
           const fiber = flFiberCol ? parseNumber(row[flFiberCol]) : null;
-          const weightVal = flWeightCol ? parseNumber(row[flWeightCol]) : null;
+          const rawWeight = flWeightCol ? parseNumber(row[flWeightCol]) : null;
+          const rawQty = flQtyCol ? parseNumber(row[flQtyCol]) : null;
+          const weightGrams =
+            rawWeight !== null && rawWeight > 0
+              ? round1(rawQty !== null && rawQty > 0 ? rawWeight * rawQty : rawWeight)
+              : null;
           const sodium = flSodiumCol ? parseNumber(row[flSodiumCol]) : null;
           const satFat = flSatFatCol ? parseNumber(row[flSatFatCol]) : null;
           const sugar = flSugarCol ? parseNumber(row[flSugarCol]) : null;
@@ -420,7 +483,7 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
             carbsGrams: round1(carb ?? 0),
             fatGrams: round1(fat ?? 0),
             fiberGrams: fiber !== null && fiber >= 0 ? round1(fiber) : 0,
-            weightGrams: weightVal !== null && weightVal > 0 ? round1(weightVal) : null,
+            weightGrams,
             sodiumMg: sodium !== null && sodium >= 0 ? round1(sodium) : null,
             saturatedFatGrams: satFat !== null && satFat >= 0 ? round1(satFat) : null,
             sugarGrams: sugar !== null && sugar >= 0 ? round1(sugar) : null,
@@ -461,7 +524,7 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
         (h) => h.includes("fiber") && !h.includes("carb") && !h.includes("minus") && !h.includes("net"),
       ]);
       const sodiumCol = findColumn(headers, [(h) => h.includes("sodium")]);
-      const satFatCol = findColumn(headers, [(h) => h.includes("saturated fat")]);
+      const satFatCol = findColumn(headers, [isSaturatedFatHeader]);
       const sugarCol = findColumn(headers, [(h) => h.includes("sugar")]);
 
       if (nameCol && calCol && proCol && carbCol && fatCol) {
@@ -542,7 +605,7 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
         (h) => h.includes("fiber") && !h.includes("carb") && !h.includes("minus") && !h.includes("net"),
       ]);
       const sodiumCol = findColumn(headers, [(h) => h.includes("sodium")]);
-      const satFatCol = findColumn(headers, [(h) => h.includes("saturated fat")]);
+      const satFatCol = findColumn(headers, [isSaturatedFatHeader]);
       const sugarCol = findColumn(headers, [(h) => h.includes("sugar")]);
 
       if (nameCol && calCol && proCol && carbCol && fatCol) {
@@ -749,9 +812,7 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
       const microSodiumCol = findColumn(headers, [
         (h) => h.includes("sodium") && !h.includes("target"),
       ]);
-      const microSatFatCol = findColumn(headers, [
-        (h) => h.includes("saturated fat") && !h.includes("target"),
-      ]);
+      const microSatFatCol = findColumn(headers, [isSaturatedFatHeader]);
       const microSugarCol = findColumn(headers, [
         (h) => h.includes("sugar") && !h.includes("target") && !h.includes("alcohol"),
       ]);
@@ -883,7 +944,7 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
       ? findColumn(headers, [(h) => h.includes("sodium") && !h.includes("target")])
       : null;
     const consumedSatFatCol = !isProgramSheet
-      ? findColumn(headers, [(h) => h.includes("saturated fat") && !h.includes("target")])
+      ? findColumn(headers, [isSaturatedFatHeader])
       : null;
     const consumedSugarCol = !isProgramSheet
       ? findColumn(headers, [

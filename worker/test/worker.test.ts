@@ -5075,4 +5075,113 @@ describe("Item-Level Food Log Import & search_food_history Tool", () => {
       true,
     );
   });
+
+  it("parses standalone Food Log CSV exports (with or without .csv extension and BOM) and multiplies Serving Qty * Serving Weight (g)", async () => {
+    const csv = [
+      '\uFEFF"Date","Time","Food Name","Serving Size","Serving Qty","Serving Weight (g)","Calories (kcal)","Fat (g)","Carbs (g)","Protein (g)","Monounsaturated Fat (g)","Polyunsaturated Fat (g)","Saturated Fat (g)","Fiber (g)","Sodium (mg)"',
+      '"2026-01-28","11:00 AM","D3 5000 Iu + K2 100 MCG","serving","1.0","0.5","0","0","0","0",,,,,',
+      '"2026-01-28","12:35 PM","Egg","large egg","3.0","50.0","210","15","0","18","6.0","3.0","4.5",,"210.0"',
+      '"2026-01-28","12:35 PM","Honeycrisp Apple","g","204.0","1.0","106","0","28","1",,,,"4.9","2.2"',
+      '"2026-01-28","12:35 PM","Original Crackers","serving","0.5","30.0","70","3","10","2",,,,"0.5","90.0"',
+      '"2026-01-29","05:30 PM","Chicken Breast Boneless Skinless Raw","oz","16.0","28.33","490","14","0","92","3.1","1.7","2.5",,"784.3"',
+    ].join("\n");
+    const csvBytes = new TextEncoder().encode(csv);
+
+    for (const filename of ["macrofactor food log.csv", "export-no-ext"]) {
+      const parsed = parseMacroFactorWorkbook(csvBytes, filename);
+      expect(parsed.sheetsFound).toEqual(["Sheet1"]);
+      expect(parsed.dailyNutritionByDate.size).toBe(0);
+      expect(parsed.foodLogEntries).toHaveLength(5);
+      expect(parsed.foodLogEntries[0]).toMatchObject({
+        id: "mf-xlsx-food-2026-01-28-0001",
+        startTime: "2026-01-28T11:00:00Z",
+        name: "D3 5000 Iu + K2 100 MCG",
+        calories: 0,
+        weightGrams: 0.5,
+      });
+      expect(parsed.foodLogEntries[1]).toMatchObject({
+        name: "Egg",
+        weightGrams: 150,
+        calories: 210,
+        proteinGrams: 18,
+        saturatedFatGrams: 4.5,
+      });
+      expect(parsed.foodLogEntries[2]).toMatchObject({
+        name: "Honeycrisp Apple",
+        weightGrams: 204,
+        fiberGrams: 4.9,
+      });
+      expect(parsed.foodLogEntries[3]).toMatchObject({
+        name: "Original Crackers",
+        weightGrams: 15,
+      });
+      expect(parsed.foodLogEntries[4]).toMatchObject({
+        name: "Chicken Breast Boneless Skinless Raw",
+        startTime: "2026-01-29T17:30:00Z",
+        weightGrams: 453.3,
+        proteinGrams: 92,
+        saturatedFatGrams: 2.5,
+      });
+    }
+
+    // End-to-end import + search_food_history
+    const env = createTestEnv();
+    const { accessToken } = await performOAuthFlow(env, "macros:read macros:write");
+    const { deviceToken } = await signInMobileUser(env);
+
+    const importRes = await invoke(env, "/api/import/macrofactor-xlsx", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        "Content-Type": "text/csv",
+        "X-Filename": "macrofactor food log.csv",
+      },
+      body: csvBytes,
+    });
+    expect(importRes.status).toBe(200);
+    const importJson = (await importRes.json()) as {
+      ok: boolean;
+      foodLogEntriesImported: number;
+      foodLogDaysImported: number;
+      nutritionDaysImported: number;
+    };
+    expect(importJson).toMatchObject({
+      ok: true,
+      foodLogEntriesImported: 5,
+      foodLogDaysImported: 2,
+      nutritionDaysImported: 0,
+    });
+
+    const searchRes = await invoke(env, "/mcp", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "search_food_history",
+          arguments: { query: "Chicken Breast", sortBy: "protein" },
+        },
+      }),
+    });
+    expect(searchRes.status).toBe(200);
+    const searchJson = (await searchRes.json()) as {
+      result: {
+        structuredContent: {
+          totalMatchingEntries: number;
+          foods: Array<{ name: string; totalProteinGrams: number; avgWeightGrams: number }>;
+        };
+      };
+    };
+    expect(searchJson.result.structuredContent.totalMatchingEntries).toBe(1);
+    expect(searchJson.result.structuredContent.foods[0]).toMatchObject({
+      name: "Chicken Breast Boneless Skinless Raw",
+      totalProteinGrams: 92,
+      avgWeightGrams: 453.3,
+    });
+  });
 });
