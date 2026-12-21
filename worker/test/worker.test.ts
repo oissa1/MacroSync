@@ -4071,3 +4071,537 @@ describe("Public Web Pages (Landing, Support, Privacy)", () => {
     }
   });
 });
+
+describe("Full-History Daily Macros, Expenditure Range & Weight Deduplication", () => {
+  it("parses daily macro totals from Calories & Macros, Quick Export, and Micronutrients while skipping Food Log", () => {
+    const wb = XLSX.utils.book_new();
+
+    // Food Log sheet should be skipped entirely (must not pollute dailyNutritionByDate)
+    const foodLogSheet = XLSX.utils.json_to_sheet([
+      {
+        Date: "2026-01-10",
+        "Food Name": "Chicken Breast",
+        "Calories (kcal)": 300,
+        "Protein (g)": 60,
+        "Carbs (g)": 0,
+        "Fat (g)": 6,
+      },
+    ]);
+    XLSX.utils.book_append_sheet(wb, foodLogSheet, "Food Log");
+
+    // Quick Export runs before Calories & Macros; dedicated sheet should win on overlap
+    const quickExportSheet = XLSX.utils.json_to_sheet([
+      {
+        Date: "2026-01-10",
+        Calories: 1999,
+        "Protein (g)": 100,
+        "Carbs (g)": 200,
+        "Fat (g)": 60,
+        "Target Calories": 2400,
+        "Target Protein (g)": 180,
+        "Target Carbs (g)": 260,
+        "Target Fat (g)": 70,
+      },
+      {
+        Date: "2026-01-11",
+        Calories: 2300,
+        "Protein (g)": 175,
+        "Carbs (g)": 240,
+        "Fat (g)": 72,
+        "Target Calories": 2400,
+        "Target Protein (g)": 180,
+        "Target Carbs (g)": 260,
+        "Target Fat (g)": 70,
+      },
+      {
+        Date: "2026-01-12",
+        Calories: 0,
+        "Protein (g)": 0,
+        "Carbs (g)": 0,
+        "Fat (g)": 0,
+        "Target Calories": 2400,
+        "Target Protein (g)": 180,
+        "Target Carbs (g)": 260,
+        "Target Fat (g)": 70,
+      },
+      {
+        Date: "2026-01-13",
+        Calories: null,
+        "Protein (g)": null,
+        "Carbs (g)": null,
+        "Fat (g)": null,
+        "Target Calories": 2400,
+        "Target Protein (g)": 180,
+        "Target Carbs (g)": 260,
+        "Target Fat (g)": 70,
+      },
+      {
+        Date: "2026-01-14",
+        Calories: 2100,
+        "Protein (g)": -5,
+        "Carbs (g)": 200,
+        "Fat (g)": 60,
+      },
+    ]);
+    XLSX.utils.book_append_sheet(wb, quickExportSheet, "Quick Export");
+
+    // Dedicated Calories & Macros sheet overrides Quick Export on 2026-01-10
+    const macrosSheet = XLSX.utils.json_to_sheet([
+      {
+        Date: "2026-01-10",
+        "Calories (kcal)": 2500.44,
+        "Protein (g)": 190.26,
+        "Carbs (g)": 260.14,
+        "Fat (g)": 78.89,
+      },
+      {
+        Date: "2026-01-15",
+        "Calories (kcal)": 2200,
+        "Protein (g)": 160,
+        "Carbs (g)": 230,
+        "Fat (g)": 65,
+        "Fiber (g)": 41.2,
+      },
+    ]);
+    XLSX.utils.book_append_sheet(wb, macrosSheet, "Calories & Macros");
+
+    // Micronutrients sheet fills missing fiber/micros without overwriting existing fiber > 0
+    const microsSheet = XLSX.utils.json_to_sheet([
+      {
+        Date: "2026-01-10",
+        "Fiber (g)": 33.5,
+        "Sodium (mg)": 2450.2,
+        "Saturated Fat (g)": 22.1,
+        "Sugars (g)": 48.7,
+      },
+      {
+        Date: "2026-01-15",
+        "Fiber (g)": 12.0,
+        "Sodium (mg)": 1800,
+      },
+    ]);
+    XLSX.utils.book_append_sheet(wb, microsSheet, "Micronutrients");
+
+    // Sheet with only target columns must NOT create dailyNutritionByDate rows
+    const targetsOnlySheet = XLSX.utils.json_to_sheet([
+      {
+        Date: "2026-01-20",
+        "Target Calories": 2400,
+        "Target Protein (g)": 180,
+        "Target Carbs (g)": 260,
+        "Target Fat (g)": 70,
+      },
+    ]);
+    XLSX.utils.book_append_sheet(wb, targetsOnlySheet, "Target History");
+
+    const xlsxBytes = new Uint8Array(
+      XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer,
+    );
+    const parsed = parseMacroFactorWorkbook(xlsxBytes, "macrofactor.xlsx");
+
+    expect(Array.from(parsed.dailyNutritionByDate.keys()).sort()).toEqual([
+      "2026-01-10",
+      "2026-01-11",
+      "2026-01-15",
+    ]);
+    expect(parsed.dailyNutritionByDate.get("2026-01-10")).toEqual({
+      calories: 2500.4,
+      proteinGrams: 190.3,
+      carbsGrams: 260.1,
+      fatGrams: 78.9,
+      fiberGrams: 33.5,
+      sodiumMg: 2450.2,
+      saturatedFatGrams: 22.1,
+      sugarGrams: 48.7,
+    });
+    expect(parsed.dailyNutritionByDate.get("2026-01-11")).toEqual({
+      calories: 2300,
+      proteinGrams: 175,
+      carbsGrams: 240,
+      fatGrams: 72,
+      fiberGrams: 0,
+    });
+    expect(parsed.dailyNutritionByDate.get("2026-01-15")).toEqual({
+      calories: 2200,
+      proteinGrams: 160,
+      carbsGrams: 230,
+      fatGrams: 65,
+      fiberGrams: 41.2,
+      sodiumMg: 1800,
+    });
+    expect(parsed.dailyNutritionByDate.has("2026-01-12")).toBe(false);
+    expect(parsed.dailyNutritionByDate.has("2026-01-13")).toBe(false);
+    expect(parsed.dailyNutritionByDate.has("2026-01-14")).toBe(false);
+    expect(parsed.dailyNutritionByDate.has("2026-01-20")).toBe(false);
+  });
+
+  it("imports xlsx daily totals without double-counting HC, protects them from reconciliation, and blocks edit/delete", async () => {
+    const env = createTestEnv();
+    const { accessToken } = await performOAuthFlow(env, "macros:read macros:write");
+    const { deviceToken } = await signInMobileUser(env);
+
+    const callMcp = async (name: string, args: Record<string, unknown>) => {
+      const res = await invoke(env, "/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        result: {
+          isError?: boolean;
+          structuredContent?: Record<string, unknown>;
+          content?: Array<{ type: string; text: string }>;
+        };
+      };
+    };
+
+    const todayStr = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Los_Angeles",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date());
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet([
+        {
+          Date: "2026-02-02",
+          "Calories (kcal)": 2100,
+          "Protein (g)": 160,
+          "Carbs (g)": 210,
+          "Fat (g)": 65,
+        },
+        {
+          Date: "2026-02-03",
+          "Calories (kcal)": 2400,
+          "Protein (g)": 180,
+          "Carbs (g)": 250,
+          "Fat (g)": 75,
+        },
+        {
+          Date: todayStr,
+          "Calories (kcal)": 9999,
+          "Protein (g)": 500,
+          "Carbs (g)": 500,
+          "Fat (g)": 500,
+        },
+      ]),
+      "Calories & Macros",
+    );
+    const xlsxBytes = new Uint8Array(
+      XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer,
+    );
+
+    const importRes = await invoke(env, "/api/import/macrofactor-xlsx", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "X-Filename": "all-time.xlsx",
+      },
+      body: xlsxBytes,
+    });
+    expect(importRes.status).toBe(200);
+    const importJson = (await importRes.json()) as {
+      ok: boolean;
+      nutritionDaysImported: number;
+      nutritionRows: number;
+    };
+    expect(importJson.ok).toBe(true);
+    expect(importJson.nutritionDaysImported).toBe(3);
+    expect(importJson.nutritionRows).toBe(3);
+
+    // Sync HC meal on 2026-02-03 and todayStr, with reconciliation window covering 2026-02-02..2026-02-03
+    const syncRes = await invoke(env, "/api/sync/health-connect", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${deviceToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        windowStartDate: "2026-02-02",
+        windowEndDate: "2026-02-03",
+        nutrition: [
+          {
+            hcRecordId: "hc-feb03-1",
+            date: "2026-02-03",
+            startTime: "2026-02-03T18:00:00Z",
+            name: "Steak & Rice",
+            calories: 850,
+            proteinGrams: 70,
+            carbsGrams: 80,
+            fatGrams: 25,
+            sourceApp: "com.sbs.strength",
+          },
+          {
+            hcRecordId: "hc-today-1",
+            date: todayStr,
+            startTime: `${todayStr}T12:00:00Z`,
+            name: "Today Oats",
+            calories: 450,
+            proteinGrams: 30,
+            carbsGrams: 60,
+            fatGrams: 10,
+            sourceApp: "com.sbs.strength",
+          },
+        ],
+        weights: [],
+      }),
+    });
+    expect(syncRes.status).toBe(200);
+    const syncJson = (await syncRes.json()) as { deletedNutrition: number };
+    // mf-xlsx-daily-2026-02-02 must NOT be deleted by reconciliation
+    expect(syncJson.deletedNutrition).toBe(0);
+
+    // get_nutrition_history: 2026-02-02 uses xlsx, 2026-02-03 uses HC only (no double-count)
+    const histRes = await callMcp("get_nutrition_history", {
+      startDate: "2026-02-02",
+      endDate: "2026-02-03",
+    });
+    const histDays = (histRes.result.structuredContent?.days ?? []) as Array<{
+      date: string;
+      entryCount: number;
+      consumed: { calories: number; proteinGrams: number };
+    }>;
+    expect(histDays).toHaveLength(2);
+    expect(histDays[0]).toMatchObject({
+      date: "2026-02-02",
+      entryCount: 1,
+      consumed: { calories: 2100, proteinGrams: 160 },
+    });
+    expect(histDays[1]).toMatchObject({
+      date: "2026-02-03",
+      entryCount: 1,
+      consumed: { calories: 850, proteinGrams: 70 },
+    });
+
+    // get_weekly_adherence: 2026-02-02 (xlsx) + 2026-02-03 (HC only)
+    const weeklyRes = await callMcp("get_weekly_adherence", { weekStartDate: "2026-02-02" });
+    expect(weeklyRes.result.structuredContent?.daysWithIntake).toBe(2);
+    expect(weeklyRes.result.structuredContent?.totalCaloriesConsumed).toBe(2950);
+
+    // get_today_summary & get_food_log on xlsx-only day show xlsx daily total
+    const feb02Summary = await callMcp("get_today_summary", { date: "2026-02-02" });
+    expect((feb02Summary.result.structuredContent?.consumed as { calories: number }).calories).toBe(2100);
+    const feb02Log = await callMcp("get_food_log", { date: "2026-02-02" });
+    expect(feb02Log.result.structuredContent?.syncedEntries).toHaveLength(1);
+    expect(
+      (feb02Log.result.structuredContent?.syncedEntries as Array<{ id: string }>)[0]?.id,
+    ).toBe("mf-xlsx-daily-2026-02-02");
+
+    // get_today_summary & get_food_log on overlapping day exclude xlsx row
+    const feb03Summary = await callMcp("get_today_summary", { date: "2026-02-03" });
+    expect((feb03Summary.result.structuredContent?.consumed as { calories: number }).calories).toBe(850);
+    const feb03Log = await callMcp("get_food_log", { date: "2026-02-03" });
+    expect(
+      (feb03Log.result.structuredContent?.syncedEntries as Array<{ id: string }>).map((e) => e.id),
+    ).toEqual(["hc-feb03-1"]);
+
+    // /api/status excludes xlsx row on todayStr when HC entry exists
+    const statusRes = await invoke(env, "/api/status", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${deviceToken}` },
+    });
+    expect(statusRes.status).toBe(200);
+    const statusJson = (await statusRes.json()) as { consumed: { calories: number } };
+    expect(statusJson.consumed.calories).toBe(450);
+
+    // delete_food & edit_food reject mf-xlsx-daily-% rows
+    const delRes = await callMcp("delete_food", { id: "mf-xlsx-daily-2026-02-02" });
+    expect(delRes.result.isError).toBe(true);
+    expect(delRes.result.content?.[0]?.text).toContain("Imported MacroFactor spreadsheet summaries");
+
+    const editRes = await callMcp("edit_food", { id: "mf-xlsx-daily-2026-02-02", calories: 1900 });
+    expect(editRes.result.isError).toBe(true);
+    expect(editRes.result.content?.[0]?.text).toContain("Imported MacroFactor spreadsheet summaries");
+  });
+
+  it("lifts the 365-day cap on get_targets_and_expenditure and supports startDate/endDate", async () => {
+    const env = createTestEnv();
+    const { accessToken } = await performOAuthFlow(env, "macros:read macros:write");
+    const { user } = await signInMobileUser(env);
+
+    const nowIso = new Date().toISOString();
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO expenditure_history (user_id, date, expenditure_kcal, trend_weight_kg, scale_weight_kg, updated_at)
+         VALUES (?, '2024-06-01', 2600, 88.0, 88.5, ?)`,
+      ).bind(user.id, nowIso),
+      env.DB.prepare(
+        `INSERT INTO expenditure_history (user_id, date, expenditure_kcal, trend_weight_kg, scale_weight_kg, updated_at)
+         VALUES (?, '2025-06-01', 2700, 82.0, 82.2, ?)`,
+      ).bind(user.id, nowIso),
+      env.DB.prepare(
+        `INSERT INTO expenditure_history (user_id, date, expenditure_kcal, trend_weight_kg, scale_weight_kg, updated_at)
+         VALUES (?, '2026-12-10', 2800, 72.5, 72.3, ?)`,
+      ).bind(user.id, nowIso),
+    ]);
+
+    const callMcp = async (args: Record<string, unknown>) => {
+      const res = await invoke(env, "/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "get_targets_and_expenditure", arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        result: {
+          isError?: boolean;
+          structuredContent?: { expenditureHistory: Array<{ date: string; expenditureKcal: number }> };
+        };
+      };
+    };
+
+    // days > 365 works
+    const overYear = await callMcp({ days: 1000 });
+    expect(overYear.result.isError).not.toBe(true);
+    expect(overYear.result.structuredContent?.expenditureHistory.map((r) => r.date)).toEqual([
+      "2026-12-10",
+      "2025-06-01",
+      "2024-06-01",
+    ]);
+
+    // startDate/endDate range works (and ignores days)
+    const rangeRes = await callMcp({
+      startDate: "2024-01-01",
+      endDate: "2025-12-31",
+      days: 1,
+    });
+    expect(rangeRes.result.isError).not.toBe(true);
+    expect(rangeRes.result.structuredContent?.expenditureHistory.map((r) => r.date)).toEqual([
+      "2025-06-01",
+      "2024-06-01",
+    ]);
+
+    // Validation errors
+    expect((await callMcp({ startDate: "not-a-date" })).result.isError).toBe(true);
+    expect((await callMcp({ startDate: "2026-01-01", endDate: "2025-01-01" })).result.isError).toBe(true);
+  });
+
+  it("deduplicates overlapping scale weights prioritizing direct scale apps and keeps spreadsheet trend weights", async () => {
+    const env = createTestEnv();
+    const { accessToken } = await performOAuthFlow(env, "macros:read macros:write");
+    const { user, deviceToken } = await signInMobileUser(env);
+
+    const nowIso = new Date().toISOString();
+    await env.DB.batch([
+      // Historical date: xlsx only
+      env.DB.prepare(
+        `INSERT INTO weight_entries (user_id, id, date, recorded_at, weight_kg, source_app, deleted, updated_at)
+         VALUES (?, 'mf-xlsx-2026-01-10', '2026-01-10', '2026-01-10T00:00:00Z', 89.0, 'macrofactor-xlsx', 0, ?)`,
+      ).bind(user.id, nowIso),
+      // Overlapping date 2026-12-15: xlsx + MacroFactor + two Renpho weigh-ins (latest Renpho must win)
+      env.DB.prepare(
+        `INSERT INTO weight_entries (user_id, id, date, recorded_at, weight_kg, source_app, deleted, updated_at)
+         VALUES (?, 'mf-xlsx-2026-12-15', '2026-12-15', '2026-12-15T23:59:59Z', 73.5, 'macrofactor-xlsx', 0, ?)`,
+      ).bind(user.id, nowIso),
+      env.DB.prepare(
+        `INSERT INTO weight_entries (user_id, id, date, recorded_at, weight_kg, source_app, deleted, updated_at)
+         VALUES (?, 'hc-mf-2026-12-15', '2026-12-15', '2026-12-15T20:00:00Z', 73.2, 'com.sbs.strength', 0, ?)`,
+      ).bind(user.id, nowIso),
+      env.DB.prepare(
+        `INSERT INTO weight_entries (user_id, id, date, recorded_at, weight_kg, source_app, deleted, updated_at)
+         VALUES (?, 'hc-renpho-am', '2026-12-15', '2026-12-15T07:00:00Z', 72.8, 'com.renpho.health', 0, ?)`,
+      ).bind(user.id, nowIso),
+      env.DB.prepare(
+        `INSERT INTO weight_entries (user_id, id, date, recorded_at, weight_kg, source_app, deleted, updated_at)
+         VALUES (?, 'hc-renpho-pm', '2026-12-15', '2026-12-15T08:00:00Z', 72.6, 'com.renpho.health', 0, ?)`,
+      ).bind(user.id, nowIso),
+      // Trend weights from spreadsheet
+      env.DB.prepare(
+        `INSERT INTO expenditure_history (user_id, date, expenditure_kcal, trend_weight_kg, scale_weight_kg, updated_at)
+         VALUES (?, '2026-12-15', 2750, 73.1, 73.5, ?)`,
+      ).bind(user.id, nowIso),
+    ]);
+
+    const callMcp = async (name: string, args: Record<string, unknown>) => {
+      const res = await invoke(env, "/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as { result: { structuredContent: Record<string, unknown> } };
+    };
+
+    const weightRes = await callMcp("get_weight_history", {
+      startDate: "2026-01-01",
+      endDate: "2026-12-31",
+    });
+    const scaleWeights = weightRes.result.structuredContent.scaleWeights as Array<{
+      id: string;
+      date: string;
+      weightKg: number;
+      sourceApp: string;
+    }>;
+    expect(scaleWeights).toHaveLength(2);
+    expect(scaleWeights[0]).toMatchObject({
+      id: "mf-xlsx-2026-01-10",
+      date: "2026-01-10",
+      weightKg: 89.0,
+      sourceApp: "macrofactor-xlsx",
+    });
+    expect(scaleWeights[1]).toMatchObject({
+      id: "hc-renpho-pm",
+      date: "2026-12-15",
+      weightKg: 72.6,
+      sourceApp: "com.renpho.health",
+    });
+
+    const trendWeights = weightRes.result.structuredContent.trendWeights as Array<{
+      date: string;
+      trendWeightKg: number;
+    }>;
+    expect(trendWeights).toEqual([
+      expect.objectContaining({ date: "2026-12-15", trendWeightKg: 73.1 }),
+    ]);
+
+    // get_today_summary also picks Renpho over MacroFactor and xlsx
+    const summaryRes = await callMcp("get_today_summary", { date: "2026-12-15" });
+    expect(summaryRes.result.structuredContent.latestScaleWeight).toMatchObject({
+      date: "2026-12-15",
+      weightKg: 72.6,
+      sourceApp: "com.renpho.health",
+    });
+
+    // /api/status also picks Renpho over MacroFactor and xlsx
+    const statusRes = await invoke(env, "/api/status", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${deviceToken}` },
+    });
+    expect(statusRes.status).toBe(200);
+    const statusJson = (await statusRes.json()) as {
+      latestWeightKg: number;
+      latestTrendWeightKg: number;
+    };
+    expect(statusJson.latestWeightKg).toBe(72.6);
+    expect(statusJson.latestTrendWeightKg).toBe(73.1);
+  });
+});

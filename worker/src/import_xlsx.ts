@@ -161,11 +161,23 @@ interface ParsedTarget {
   fatGrams: number;
 }
 
+export interface ParsedDailyNutrition {
+  calories: number;
+  proteinGrams: number;
+  carbsGrams: number;
+  fatGrams: number;
+  fiberGrams: number;
+  sodiumMg?: number;
+  saturatedFatGrams?: number;
+  sugarGrams?: number;
+}
+
 export interface MacroFactorImportSummary {
   sheetsFound: string[];
   targets: Map<number, ParsedTarget>;
   expenditureByDate: Map<string, ParsedExpenditure>;
   weightsByDate: Map<string, number>;
+  dailyNutritionByDate: Map<string, ParsedDailyNutrition>;
   savedMeals: ParsedSavedMeal[];
 }
 
@@ -180,6 +192,17 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
   const explicitProgramDows = new Set<number>();
   const expenditureByDate = new Map<string, ParsedExpenditure>();
   const weightsByDate = new Map<string, number>();
+  const dailyNutritionByDate = new Map<string, ParsedDailyNutrition>();
+  const dedicatedNutritionDates = new Set<string>();
+  const microsByDate = new Map<
+    string,
+    {
+      fiberGrams?: number;
+      sodiumMg?: number;
+      saturatedFatGrams?: number;
+      sugarGrams?: number;
+    }
+  >();
   const savedMealsBySlug = new Map<string, ParsedSavedMeal>();
 
   // Track latest date per day-of-week when inferring targets from dated rows or versioned program sheets
@@ -209,12 +232,17 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
     const sheet = workbook.Sheets[sheetName];
     if (!sheet) continue;
 
+    const sheetNorm = normKey(sheetName);
+    // Skip item-level Food Log sheets to avoid excessive Worker CPU/memory usage and clobbering daily totals
+    if (sheetNorm === "food log" || sheetNorm.includes("food log")) {
+      continue;
+    }
+
     const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: null });
     if (rows.length === 0) continue;
 
     const headers = Object.keys(rows[0] ?? {});
     if (headers.length === 0) continue;
-    const sheetNorm = normKey(sheetName);
 
     const dateCol = findColumn(headers, [(h) => h === "date", (h) => h.startsWith("date ")]);
     const dayCol = findColumn(headers, [
@@ -519,8 +547,47 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
       }
     }
 
-    // 2. Dated sheets: Expenditure, Scale Weight, Weight Trend, Calories & Macros, Quick Export
+    // 2. Dated sheets: Expenditure, Scale Weight, Weight Trend, Calories & Macros, Micronutrients, Quick Export
     if (!dateCol) continue;
+
+    if (sheetNorm.includes("micronutrient")) {
+      const microFiberCol = findColumn(headers, [
+        (h) => h === "fiber g" || h === "fiber" || h === "dietary fiber g" || h === "dietary fiber",
+        (h) =>
+          h.includes("fiber") &&
+          !h.includes("target") &&
+          !h.includes("carb") &&
+          !h.includes("minus") &&
+          !h.includes("net"),
+      ]);
+      const microSodiumCol = findColumn(headers, [
+        (h) => h.includes("sodium") && !h.includes("target"),
+      ]);
+      const microSatFatCol = findColumn(headers, [
+        (h) => h.includes("saturated fat") && !h.includes("target"),
+      ]);
+      const microSugarCol = findColumn(headers, [
+        (h) => h.includes("sugar") && !h.includes("target") && !h.includes("alcohol"),
+      ]);
+
+      for (const row of rows) {
+        const dateStr = parseDateCell(row[dateCol]);
+        if (!dateStr) continue;
+        const existing = microsByDate.get(dateStr) ?? {};
+        const fiber = microFiberCol ? parseNumber(row[microFiberCol]) : null;
+        const sodium = microSodiumCol ? parseNumber(row[microSodiumCol]) : null;
+        const satFat = microSatFatCol ? parseNumber(row[microSatFatCol]) : null;
+        const sugar = microSugarCol ? parseNumber(row[microSugarCol]) : null;
+        if (fiber !== null && fiber >= 0) existing.fiberGrams = round1(fiber);
+        if (sodium !== null && sodium >= 0) existing.sodiumMg = round1(sodium);
+        if (satFat !== null && satFat >= 0) existing.saturatedFatGrams = round1(satFat);
+        if (sugar !== null && sugar >= 0) existing.sugarGrams = round1(sugar);
+        if (Object.keys(existing).length > 0) {
+          microsByDate.set(dateStr, existing);
+        }
+      }
+      continue;
+    }
 
     const expCol = findColumn(headers, [
       (h) => h.includes("expenditure"),
@@ -554,6 +621,93 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
     const targetFatCol = findColumn(headers, [
       (h) => h.includes("target") && h.includes("fat"),
     ]);
+
+    const consumedCalCol = !isProgramSheet
+      ? findColumn(headers, [
+          (h) =>
+            h === "calories" ||
+            h === "calories kcal" ||
+            h === "kcal" ||
+            h === "energy" ||
+            h === "energy kcal",
+          (h) =>
+            h.includes("calorie") &&
+            !h.includes("target") &&
+            !h.includes("expenditure") &&
+            !h.includes("average") &&
+            !h.includes("goal") &&
+            !h.includes("deficit") &&
+            !h.includes("surplus"),
+        ])
+      : null;
+    const consumedProCol = !isProgramSheet
+      ? findColumn(headers, [
+          (h) => h === "protein" || h === "protein g",
+          (h) =>
+            h.includes("protein") &&
+            !h.includes("target") &&
+            !h.includes("average") &&
+            !h.includes("goal"),
+        ])
+      : null;
+    const consumedCarbCol = !isProgramSheet
+      ? findColumn(headers, [
+          (h) =>
+            h === "carbs" ||
+            h === "carbs g" ||
+            h === "carbohydrates" ||
+            h === "carbohydrates g",
+          (h) =>
+            h.includes("carb") &&
+            !h.includes("target") &&
+            !h.includes("average") &&
+            !h.includes("goal") &&
+            !h.includes("minus") &&
+            !h.includes("net") &&
+            !h.includes("fiber"),
+        ])
+      : null;
+    const consumedFatCol = !isProgramSheet
+      ? findColumn(headers, [
+          (h) => h === "fat" || h === "fat g" || h === "total fat" || h === "total fat g",
+          (h) =>
+            h.startsWith("fat ") &&
+            !h.includes("target") &&
+            !h.includes("average") &&
+            !h.includes("goal") &&
+            !h.includes("saturated") &&
+            !h.includes("trans") &&
+            !h.includes("mono") &&
+            !h.includes("poly") &&
+            !h.includes("omega"),
+        ])
+      : null;
+    const consumedFiberCol = !isProgramSheet
+      ? findColumn(headers, [
+          (h) => h === "fiber g" || h === "fiber" || h === "dietary fiber g" || h === "dietary fiber",
+          (h) =>
+            h.includes("fiber") &&
+            !h.includes("target") &&
+            !h.includes("carb") &&
+            !h.includes("minus") &&
+            !h.includes("net"),
+        ])
+      : null;
+    const consumedSodiumCol = !isProgramSheet
+      ? findColumn(headers, [(h) => h.includes("sodium") && !h.includes("target")])
+      : null;
+    const consumedSatFatCol = !isProgramSheet
+      ? findColumn(headers, [(h) => h.includes("saturated fat") && !h.includes("target")])
+      : null;
+    const consumedSugarCol = !isProgramSheet
+      ? findColumn(headers, [
+          (h) => h.includes("sugar") && !h.includes("target") && !h.includes("alcohol"),
+        ])
+      : null;
+    const hasConsumedMacroCols = Boolean(
+      consumedCalCol && consumedProCol && consumedCarbCol && consumedFatCol,
+    );
+    const isDedicatedMacrosSheet = sheetNorm.includes("calories") && sheetNorm.includes("macro");
 
     for (const row of rows) {
       const dateStr = parseDateCell(row[dateCol]);
@@ -609,6 +763,38 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
         mergeExp(dateStr, patch);
       }
 
+      if (hasConsumedMacroCols) {
+        const cal = parseNumber(row[consumedCalCol!]);
+        const pro = parseNumber(row[consumedProCol!]);
+        const carb = parseNumber(row[consumedCarbCol!]);
+        const fat = parseNumber(row[consumedFatCol!]);
+        const hasNegativeMacro =
+          (pro !== null && pro < 0) ||
+          (carb !== null && carb < 0) ||
+          (fat !== null && fat < 0);
+        if (cal !== null && cal > 0 && !hasNegativeMacro) {
+          if (!dedicatedNutritionDates.has(dateStr) || isDedicatedMacrosSheet) {
+            const fiber = consumedFiberCol ? parseNumber(row[consumedFiberCol]) : null;
+            const sodium = consumedSodiumCol ? parseNumber(row[consumedSodiumCol]) : null;
+            const satFat = consumedSatFatCol ? parseNumber(row[consumedSatFatCol]) : null;
+            const sugar = consumedSugarCol ? parseNumber(row[consumedSugarCol]) : null;
+            dailyNutritionByDate.set(dateStr, {
+              calories: round1(cal),
+              proteinGrams: round1(pro ?? 0),
+              carbsGrams: round1(carb ?? 0),
+              fatGrams: round1(fat ?? 0),
+              fiberGrams: fiber !== null && fiber >= 0 ? round1(fiber) : 0,
+              ...(sodium !== null && sodium >= 0 ? { sodiumMg: round1(sodium) } : {}),
+              ...(satFat !== null && satFat >= 0 ? { saturatedFatGrams: round1(satFat) } : {}),
+              ...(sugar !== null && sugar >= 0 ? { sugarGrams: round1(sugar) } : {}),
+            });
+            if (isDedicatedMacrosSheet) {
+              dedicatedNutritionDates.add(dateStr);
+            }
+          }
+        }
+      }
+
       // If this sheet has dated target columns (e.g. Quick Export or Calories & Macros),
       // capture the most recent target for each day of week (only if not already set by Macro Program)
       if (targetCalCol && targetProCol && targetCarbCol && targetFatCol) {
@@ -635,6 +821,23 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
     }
   }
 
+  for (const [dateStr, micros] of microsByDate.entries()) {
+    const nut = dailyNutritionByDate.get(dateStr);
+    if (!nut) continue;
+    if (nut.fiberGrams === 0 && micros.fiberGrams !== undefined && micros.fiberGrams > 0) {
+      nut.fiberGrams = micros.fiberGrams;
+    }
+    if (nut.sodiumMg === undefined && micros.sodiumMg !== undefined) {
+      nut.sodiumMg = micros.sodiumMg;
+    }
+    if (nut.saturatedFatGrams === undefined && micros.saturatedFatGrams !== undefined) {
+      nut.saturatedFatGrams = micros.saturatedFatGrams;
+    }
+    if (nut.sugarGrams === undefined && micros.sugarGrams !== undefined) {
+      nut.sugarGrams = micros.sugarGrams;
+    }
+  }
+
   if (activeWeightGoal && expenditureByDate.size > 0) {
     const latestDate = [...expenditureByDate.keys()].sort().pop();
     if (latestDate) {
@@ -647,6 +850,7 @@ export function parseMacroFactorWorkbook(bytes: Uint8Array, filename?: string): 
     targets,
     expenditureByDate,
     weightsByDate,
+    dailyNutritionByDate,
     savedMeals: Array.from(savedMealsBySlug.values()),
   };
 }
@@ -768,6 +972,46 @@ export async function handleMacroFactorImport(request: Request, env: Env): Promi
     );
   }
 
+  for (const [dateStr, nut] of parsed.dailyNutritionByDate.entries()) {
+    const id = `mf-xlsx-daily-${dateStr}`;
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO nutrition_entries
+          (user_id, id, date, start_time, end_time, name, meal_type, calories, protein_g, carbs_g, fat_g, fiber_g, weight_g, sodium_mg, saturated_fat_g, sugar_g, source_app, deleted, updated_at)
+         VALUES (?, ?, ?, ?, NULL, 'MacroFactor Daily Total', NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'macrofactor-xlsx', 0, ?)
+         ON CONFLICT(user_id, id) DO UPDATE SET
+          date = excluded.date,
+          start_time = excluded.start_time,
+          name = excluded.name,
+          calories = excluded.calories,
+          protein_g = excluded.protein_g,
+          carbs_g = excluded.carbs_g,
+          fat_g = excluded.fat_g,
+          fiber_g = excluded.fiber_g,
+          sodium_mg = COALESCE(excluded.sodium_mg, nutrition_entries.sodium_mg),
+          saturated_fat_g = COALESCE(excluded.saturated_fat_g, nutrition_entries.saturated_fat_g),
+          sugar_g = COALESCE(excluded.sugar_g, nutrition_entries.sugar_g),
+          source_app = 'macrofactor-xlsx',
+          deleted = 0,
+          updated_at = excluded.updated_at`,
+      ).bind(
+        userId,
+        id,
+        dateStr,
+        `${dateStr}T00:00:00Z`,
+        nut.calories,
+        nut.proteinGrams,
+        nut.carbsGrams,
+        nut.fatGrams,
+        nut.fiberGrams,
+        nut.sodiumMg ?? null,
+        nut.saturatedFatGrams ?? null,
+        nut.sugarGrams ?? null,
+        nowIso,
+      ),
+    );
+  }
+
   for (const meal of parsed.savedMeals) {
     if (meal.source === "macrofactor_recipe" && meal.id.startsWith("mf-recipe-")) {
       const legacyCustomId = `mf-custom-${meal.id.slice("mf-recipe-".length)}`;
@@ -845,6 +1089,7 @@ export async function handleMacroFactorImport(request: Request, env: Env): Promi
     targetsUpdated: parsed.targets.size,
     expenditureRows: parsed.expenditureByDate.size,
     weightRows: parsed.weightsByDate.size,
+    nutritionDaysImported: parsed.dailyNutritionByDate.size,
     savedMealsImported: parsed.savedMeals.length,
   });
 
@@ -855,6 +1100,8 @@ export async function handleMacroFactorImport(request: Request, env: Env): Promi
     targetRows: parsed.targets.size,
     expenditureRows: parsed.expenditureByDate.size,
     weightRows: parsed.weightsByDate.size,
+    nutritionDaysImported: parsed.dailyNutritionByDate.size,
+    nutritionRows: parsed.dailyNutritionByDate.size,
     savedMealsImported: parsed.savedMeals.length,
     latestExpenditureKcal: latestExp?.expenditure_kcal ?? null,
     latestTrendWeightKg: latestExp?.trend_weight_kg ?? null,

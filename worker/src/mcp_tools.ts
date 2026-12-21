@@ -1,10 +1,13 @@
 import {
   applyTargetOverrides,
+  deduplicateScaleWeightsByDate,
   formatSavedMeal,
   getEffectiveFiberGoal,
   getSyncQueueStatus,
   getUserTargetOverrides,
+  isXlsxNutritionRow,
   parseTargetOverridesJson,
+  pickPreferredWeightForDate,
   TARGET_OVERRIDES_META_KEY,
 } from "./db";
 import { logInfo } from "./log";
@@ -112,7 +115,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: "get_nutrition_history",
     title: "Get Nutrition History",
     description:
-      "Returns daily calorie and macro totals, day-of-week targets, and adherence deltas for a date range.",
+      "Returns daily calorie and macro totals, day-of-week targets, and adherence deltas for a date range, combining live Health Connect food logs with imported MacroFactor spreadsheet daily totals (Health Connect entries take precedence on overlapping dates).",
     scope: "macros:read",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
@@ -129,7 +132,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: "get_targets_and_expenditure",
     title: "Get Macro Targets & Expenditure",
     description:
-      "Returns all 7 day-of-week macro targets plus recent MacroFactor expenditure (TDEE), trend weight history, and current goal info.",
+      "Returns all 7 day-of-week macro targets plus MacroFactor expenditure (TDEE), trend weight history, and current goal info. Pass optional startDate/endDate (YYYY-MM-DD) for arbitrary multi-year ranges, or days (up to 3650, default 30).",
     scope: "macros:read",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
@@ -139,8 +142,16 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         days: {
           type: "integer",
           minimum: 1,
-          maximum: 365,
-          description: "Number of recent days of expenditure history to return (default 30).",
+          maximum: 3650,
+          description: "Number of recent days of expenditure history to return (default 30, max 3650). Ignored if startDate or endDate is provided.",
+        },
+        startDate: {
+          type: "string",
+          description: "Optional start date (YYYY-MM-DD, inclusive) for expenditure history.",
+        },
+        endDate: {
+          type: "string",
+          description: "Optional end date (YYYY-MM-DD, inclusive) for expenditure history.",
         },
       },
     },
@@ -149,7 +160,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: "get_weight_history",
     title: "Get Weight History",
     description:
-      "Returns scale weight entries (in kg and lbs) and MacroFactor trend weights for a date range.",
+      "Returns deduplicated scale weight entries (one preferred reading per date in kg and lbs, prioritizing direct Health Connect scale apps over MacroFactor/spreadsheet imports) and MacroFactor spreadsheet trend weights for a date range.",
     scope: "macros:read",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
@@ -661,7 +672,7 @@ async function buildDaySummary(
 ) {
   const dow = getDayOfWeekMon0(dateStr);
 
-  const [syncedMealsRes, pendingMeals, targetRow, latestExp, latestWeight, metaRows, syncQueue] =
+  const [syncedMealsRes, pendingMeals, targetRow, latestExp, latestWeightRows, metaRows, syncQueue] =
     await Promise.all([
       db
         .prepare(
@@ -689,11 +700,12 @@ async function buildDaySummary(
         .prepare(
           `SELECT * FROM weight_entries
            WHERE user_id = ? AND deleted = 0
-           ORDER BY date DESC, recorded_at DESC
-           LIMIT 1`,
+             AND date = (
+               SELECT MAX(date) FROM weight_entries WHERE user_id = ? AND deleted = 0
+             )`,
         )
-        .bind(userId)
-        .first<WeightEntryRow>(),
+        .bind(userId, userId)
+        .all<WeightEntryRow>(),
       db
         .prepare(
           "SELECT key, value FROM sync_meta WHERE user_id = ? AND key IN ('last_hc_sync_at', 'last_xlsx_import_at', ?)",
@@ -703,7 +715,12 @@ async function buildDaySummary(
       getSyncQueueStatus(env, userId),
     ]);
 
-  const syncedMeals = syncedMealsRes.results ?? [];
+  const latestWeight = pickPreferredWeightForDate(latestWeightRows.results ?? []);
+  const rawSyncedMeals = syncedMealsRes.results ?? [];
+  const hasNonXlsxMeals = rawSyncedMeals.some((m) => !isXlsxNutritionRow(m));
+  const syncedMeals = hasNonXlsxMeals
+    ? rawSyncedMeals.filter((m) => !isXlsxNutritionRow(m))
+    : rawSyncedMeals;
   const syncedIds = new Set(syncedMeals.map((m) => m.id));
   const dedupedPendingMeals = pendingMeals.filter(
     (p) => !p.hcRecordId || !syncedIds.has(p.hcRecordId),
@@ -881,10 +898,16 @@ export async function dispatchTool(
         getPendingNutritionForDate(env.DB, userId, date),
       ]);
 
+      const rawSyncedEntries = syncedRes.results ?? [];
+      const hasNonXlsxEntries = rawSyncedEntries.some((m) => !isXlsxNutritionRow(m));
+      const syncedEntries = hasNonXlsxEntries
+        ? rawSyncedEntries.filter((m) => !isXlsxNutritionRow(m))
+        : rawSyncedEntries;
+
       return {
         date,
         timezone,
-        syncedEntries: (syncedRes.results ?? []).map((m) => ({
+        syncedEntries: syncedEntries.map((m) => ({
           id: m.id,
           name: m.name,
           mealType: m.meal_type,
@@ -930,6 +953,7 @@ export async function dispatchTool(
       const [aggRes, targetsRes, pendingRes, targetOverrides] = await Promise.all([
         env.DB.prepare(
           `SELECT date,
+            CASE WHEN id LIKE 'mf-xlsx-%' OR COALESCE(source_app, '') = 'macrofactor-xlsx' THEN 1 ELSE 0 END AS is_xlsx,
             SUM(calories) AS calories,
             SUM(protein_g) AS protein_g,
             SUM(carbs_g) AS carbs_g,
@@ -938,12 +962,13 @@ export async function dispatchTool(
             COUNT(*) AS entry_count
            FROM nutrition_entries
            WHERE user_id = ? AND date >= ? AND date <= ? AND deleted = 0
-           GROUP BY date
-           ORDER BY date ASC`,
+           GROUP BY date, is_xlsx
+           ORDER BY date ASC, is_xlsx ASC`,
         )
           .bind(userId, startDate, endDate)
           .all<{
             date: string;
+            is_xlsx: number;
             calories: number;
             protein_g: number;
             carbs_g: number;
@@ -978,6 +1003,9 @@ export async function dispatchTool(
       >();
 
       for (const r of aggRes.results ?? []) {
+        if (r.is_xlsx === 1 && dayTotals.has(r.date)) {
+          continue;
+        }
         dayTotals.set(r.date, {
           calories: r.calories,
           proteinGrams: r.protein_g,
@@ -1053,23 +1081,65 @@ export async function dispatchTool(
     }
 
     case "get_targets_and_expenditure": {
-      const days = typeof args.days === "number" ? args.days : 30;
-      const timezone = await getUserTimezone(env.DB, env, userId);
-      const todayDate = formatDateInTimezone(new Date(), timezone);
-      const sinceDate = addDays(todayDate, -(days - 1));
+      const rawStartDate =
+        typeof args.startDate === "string" && args.startDate.trim()
+          ? args.startDate.trim()
+          : null;
+      const rawEndDate =
+        typeof args.endDate === "string" && args.endDate.trim()
+          ? args.endDate.trim()
+          : null;
+      if (rawStartDate !== null && !isValidDateString(rawStartDate)) {
+        throw new ToolValidationError("startDate must be a valid YYYY-MM-DD string.");
+      }
+      if (rawEndDate !== null && !isValidDateString(rawEndDate)) {
+        throw new ToolValidationError("endDate must be a valid YYYY-MM-DD string.");
+      }
+      if (rawStartDate !== null && rawEndDate !== null && rawStartDate > rawEndDate) {
+        throw new ToolValidationError("startDate must be on or before endDate.");
+      }
 
-      const [targetsRes, expRes, targetOverrides] = await Promise.all([
-        env.DB.prepare("SELECT * FROM daily_targets WHERE user_id = ? ORDER BY day_of_week ASC")
-          .bind(userId)
-          .all<DailyTargetRow>(),
-        env.DB.prepare(
+      const timezone = await getUserTimezone(env.DB, env, userId);
+      const hasDateRange = rawStartDate !== null || rawEndDate !== null;
+      let expQueryPromise: Promise<D1Result<ExpenditureRow>>;
+
+      if (hasDateRange) {
+        const clauses = ["user_id = ?"];
+        const bindings: unknown[] = [userId];
+        if (rawStartDate !== null) {
+          clauses.push("date >= ?");
+          bindings.push(rawStartDate);
+        }
+        if (rawEndDate !== null) {
+          clauses.push("date <= ?");
+          bindings.push(rawEndDate);
+        }
+        expQueryPromise = env.DB.prepare(
+          `SELECT * FROM expenditure_history
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY date DESC`,
+        )
+          .bind(...bindings)
+          .all<ExpenditureRow>();
+      } else {
+        const days = typeof args.days === "number" ? args.days : 30;
+        const todayDate = formatDateInTimezone(new Date(), timezone);
+        const sinceDate = addDays(todayDate, -(days - 1));
+        expQueryPromise = env.DB.prepare(
           `SELECT * FROM expenditure_history
            WHERE user_id = ? AND date >= ?
            ORDER BY date DESC
            LIMIT ?`,
         )
           .bind(userId, sinceDate, days)
-          .all<ExpenditureRow>(),
+          .all<ExpenditureRow>();
+      }
+
+      const [targetsRes, expRes, targetOverrides] = await Promise.all([
+        env.DB.prepare("SELECT * FROM daily_targets WHERE user_id = ? ORDER BY day_of_week ASC")
+          .bind(userId)
+          .all<DailyTargetRow>(),
+        expQueryPromise,
         getUserTargetOverrides(env.DB, userId),
       ]);
 
@@ -1155,10 +1225,12 @@ export async function dispatchTool(
           .all<Pick<ExpenditureRow, "date" | "trend_weight_kg" | "scale_weight_kg">>(),
       ]);
 
+      const deduplicatedWeights = deduplicateScaleWeightsByDate(weightsRes.results ?? []);
+
       return {
         startDate,
         endDate,
-        scaleWeights: (weightsRes.results ?? []).map((w) => ({
+        scaleWeights: deduplicatedWeights.map((w) => ({
           id: w.id,
           date: w.date,
           recordedAt: w.recorded_at,
@@ -1307,6 +1379,12 @@ export async function dispatchTool(
         throw new ToolValidationError("Food entry not found.");
       }
 
+      if (isXlsxNutritionRow(row)) {
+        throw new ToolValidationError(
+          "Imported MacroFactor spreadsheet summaries cannot be edited or deleted individually; re-import an updated spreadsheet or edit in MacroFactor.",
+        );
+      }
+
       const pendingDeleteId = crypto.randomUUID();
       const deletePayload: PendingDeleteNutritionPayload = { hcRecordId: row.id };
 
@@ -1436,6 +1514,12 @@ export async function dispatchTool(
 
       if (!row) {
         throw new ToolValidationError("Food entry not found.");
+      }
+
+      if (isXlsxNutritionRow(row)) {
+        throw new ToolValidationError(
+          "Imported MacroFactor spreadsheet summaries cannot be edited or deleted individually; re-import an updated spreadsheet or edit in MacroFactor.",
+        );
       }
 
       const name = args.name !== undefined ? String(args.name).trim() : row.name;
@@ -2059,16 +2143,19 @@ export async function dispatchTool(
       const [aggRes, targetsRes, pendingRes, expRes, targetOverrides] = await Promise.all([
         env.DB.prepare(
           `SELECT date,
+            CASE WHEN id LIKE 'mf-xlsx-%' OR COALESCE(source_app, '') = 'macrofactor-xlsx' THEN 1 ELSE 0 END AS is_xlsx,
             SUM(calories) AS calories,
             SUM(protein_g) AS protein_g,
             COUNT(*) AS entry_count
            FROM nutrition_entries
            WHERE user_id = ? AND date >= ? AND date <= ? AND deleted = 0
-           GROUP BY date`,
+           GROUP BY date, is_xlsx
+           ORDER BY date ASC, is_xlsx ASC`,
         )
           .bind(userId, weekStartDate, weekEndDate)
           .all<{
             date: string;
+            is_xlsx: number;
             calories: number;
             protein_g: number;
             entry_count: number;
@@ -2113,6 +2200,9 @@ export async function dispatchTool(
         { calories: number; proteinGrams: number; entryCount: number }
       >();
       for (const r of aggRes.results ?? []) {
+        if (r.is_xlsx === 1 && intakeByDate.has(r.date)) {
+          continue;
+        }
         intakeByDate.set(r.date, {
           calories: r.calories,
           proteinGrams: r.protein_g,

@@ -94,6 +94,83 @@ export function applyTargetOverrides(
   };
 }
 
+export function isXlsxNutritionRow(row: { id: string; source_app: string | null }): boolean {
+  return row.id.startsWith("mf-xlsx-") || row.source_app === "macrofactor-xlsx";
+}
+
+export function getWeightSourcePriority(row: { id: string; source_app: string | null }): number {
+  if (row.id.startsWith("mf-xlsx-") || row.source_app === "macrofactor-xlsx") {
+    return 1;
+  }
+  if (row.source_app === "macro-sync-pending") {
+    return 2;
+  }
+  if (
+    !row.source_app ||
+    row.source_app === "com.sbs.strength" ||
+    row.source_app === "com.omarissa.macrosync"
+  ) {
+    return 3;
+  }
+  return 4;
+}
+
+export function pickPreferredWeightForDate<
+  T extends { id: string; recorded_at: string; updated_at?: string; source_app: string | null },
+>(rows: T[]): T | null {
+  if (rows.length === 0) return null;
+  let best = rows[0]!;
+  let bestPriority = getWeightSourcePriority(best);
+
+  for (let i = 1; i < rows.length; i++) {
+    const candidate = rows[i]!;
+    const candidatePriority = getWeightSourcePriority(candidate);
+    if (candidatePriority > bestPriority) {
+      best = candidate;
+      bestPriority = candidatePriority;
+    } else if (candidatePriority === bestPriority) {
+      if (candidate.recorded_at > best.recorded_at) {
+        best = candidate;
+      } else if (
+        candidate.recorded_at === best.recorded_at &&
+        (candidate.updated_at ?? "") > (best.updated_at ?? "")
+      ) {
+        best = candidate;
+      }
+    }
+  }
+
+  return best;
+}
+
+export function deduplicateScaleWeightsByDate<
+  T extends {
+    id: string;
+    date: string;
+    recorded_at: string;
+    updated_at?: string;
+    source_app: string | null;
+  },
+>(rows: T[]): T[] {
+  const byDate = new Map<string, T[]>();
+  for (const row of rows) {
+    const list = byDate.get(row.date);
+    if (list) {
+      list.push(row);
+    } else {
+      byDate.set(row.date, [row]);
+    }
+  }
+
+  const out: T[] = [];
+  const sortedDates = Array.from(byDate.keys()).sort((a, b) => a.localeCompare(b));
+  for (const date of sortedDates) {
+    const best = pickPreferredWeightForDate(byDate.get(date)!);
+    if (best) out.push(best);
+  }
+  return out;
+}
+
 export async function batchInChunks(
   db: D1Database,
   statements: D1PreparedStatement[],

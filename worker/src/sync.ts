@@ -6,6 +6,7 @@ import {
   getEffectiveFiberGoal,
   getSyncQueueStatus,
   parseTargetOverridesJson,
+  pickPreferredWeightForDate,
   TARGET_OVERRIDES_META_KEY,
 } from "./db";
 import { isEmailAllowed, isFastSyncEmail } from "./google_auth";
@@ -300,7 +301,7 @@ export async function handleHealthConnectSync(request: Request, env: Env): Promi
   if (hasValidWindow) {
     const existingNut = await env.DB.prepare(
       `SELECT id FROM nutrition_entries
-       WHERE user_id = ? AND deleted = 0 AND date >= ? AND date <= ?`,
+       WHERE user_id = ? AND deleted = 0 AND date >= ? AND date <= ? AND id NOT LIKE 'mf-xlsx-%'`,
     )
       .bind(userId, body.windowStartDate, body.windowEndDate)
       .all<{ id: string }>();
@@ -695,7 +696,7 @@ export async function handleApiStatus(request: Request, env: Env): Promise<Respo
   const todayDate = formatDateInTimezone(new Date(), timezone);
   const dayOfWeek = getDayOfWeekMon0(todayDate);
 
-  const [metaRows, todayAgg, pendingRows, targetRowsRes, latestExp, latestWeight, syncQueue] =
+  const [metaRows, todayAgg, pendingRows, targetRowsRes, latestExp, latestWeightRows, syncQueue] =
     await Promise.all([
       env.DB.prepare(
         "SELECT key, value FROM sync_meta WHERE user_id = ? AND key IN ('last_hc_sync_at', 'last_xlsx_import_at', ?)",
@@ -713,7 +714,18 @@ export async function handleApiStatus(request: Request, env: Env): Promise<Respo
           COALESCE(SUM(fat_g), 0) AS fat_g,
           COALESCE(SUM(fiber_g), 0) AS fiber_g
          FROM nutrition_entries
-         WHERE user_id = ? AND date = ? AND deleted = 0`,
+         WHERE user_id = ? AND date = ? AND deleted = 0
+           AND (
+             (id NOT LIKE 'mf-xlsx-%' AND COALESCE(source_app, '') != 'macrofactor-xlsx')
+             OR NOT EXISTS (
+               SELECT 1 FROM nutrition_entries n2
+               WHERE n2.user_id = nutrition_entries.user_id
+                 AND n2.date = nutrition_entries.date
+                 AND n2.deleted = 0
+                 AND n2.id NOT LIKE 'mf-xlsx-%'
+                 AND COALESCE(n2.source_app, '') != 'macrofactor-xlsx'
+             )
+           )`,
       )
         .bind(userId, todayDate)
         .first<{
@@ -753,16 +765,19 @@ export async function handleApiStatus(request: Request, env: Env): Promise<Respo
         .bind(userId)
         .first<Pick<ExpenditureRow, "expenditure_kcal" | "trend_weight_kg">>(),
       env.DB.prepare(
-        `SELECT weight_kg
+        `SELECT id, weight_kg, recorded_at, updated_at, source_app
          FROM weight_entries
          WHERE user_id = ? AND deleted = 0
-         ORDER BY date DESC, recorded_at DESC
-         LIMIT 1`,
+           AND date = (
+             SELECT MAX(date) FROM weight_entries WHERE user_id = ? AND deleted = 0
+           )`,
       )
-        .bind(userId)
-        .first<Pick<WeightEntryRow, "weight_kg">>(),
+        .bind(userId, userId)
+        .all<Pick<WeightEntryRow, "id" | "weight_kg" | "recorded_at" | "updated_at" | "source_app">>(),
       getSyncQueueStatus(env, userId),
     ]);
+
+  const latestWeight = pickPreferredWeightForDate(latestWeightRows.results ?? []);
 
   const metaMap = new Map<string, string>();
   for (const r of metaRows.results ?? []) {
