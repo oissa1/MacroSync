@@ -298,21 +298,21 @@ class SyncModelsTest {
     @Test
     fun normalizeServerUrl_trimsWhitespaceAndTrailingSlash() {
         assertEquals(
-            "https://macro-sync.omar.workers.dev",
-            SettingsStore.normalizeServerUrl("  https://macro-sync.omar.workers.dev///  ")
+            "https://macrosync.omar.workers.dev",
+            SettingsStore.normalizeServerUrl("  https://macrosync.omar.workers.dev///  ")
         )
     }
 
     @Test
     fun validateServerUrl_enforcesHttpsExceptLocalDev() {
-        assertNull(SettingsStore.validateServerUrl("https://macro-sync.omar.workers.dev"))
+        assertNull(SettingsStore.validateServerUrl("https://macrosync.omar.workers.dev"))
         assertNull(SettingsStore.validateServerUrl("http://localhost:8787"))
         assertNull(SettingsStore.validateServerUrl("http://10.0.2.2:8787/"))
 
         assertNotNull(SettingsStore.validateServerUrl(""))
         assertNotNull(SettingsStore.validateServerUrl("   "))
-        assertNotNull(SettingsStore.validateServerUrl("http://macro-sync.omar.workers.dev"))
-        assertNotNull(SettingsStore.validateServerUrl("ftp://macro-sync.omar.workers.dev"))
+        assertNotNull(SettingsStore.validateServerUrl("http://macrosync.omar.workers.dev"))
+        assertNotNull(SettingsStore.validateServerUrl("ftp://macrosync.omar.workers.dev"))
         assertNotNull(SettingsStore.validateServerUrl("not a url"))
     }
 

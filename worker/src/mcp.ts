@@ -33,7 +33,7 @@ const RPC_UNSUPPORTED_VERSION = -32022;
 const SERVER_CAPABILITIES = { tools: { listChanged: false } };
 
 const SERVER_INSTRUCTIONS = [
-  "Macro-Sync connects Gemini to the user's MacroFactor & Health Connect nutrition, expenditure, and weight data.",
+  "MacroSync connects Gemini to the user's MacroFactor & Health Connect nutrition, expenditure, and weight data.",
   "1. Start with `get_today_summary` to inspect today's consumed macros (including pending queued entries), remaining targets, latest TDEE, and latest weight.",
   "2. Use `get_food_log`, `get_nutrition_history`, `search_food_history`, `get_targets_and_expenditure`, and `get_weight_history` for detailed historical analysis (use `search_food_history` for all-time food frequency, keyword search, and top macro-driver questions).",
   "3. Only call write tools (`log_food`, `log_weight`, `update_targets_and_expenditure`) when the user explicitly asks to log food/weight or update their macro targets/expenditure.",

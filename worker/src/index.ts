@@ -71,7 +71,7 @@ const handler: ExportedHandler<Env> = {
         return new Response(null, {
           status: 302,
           headers: {
-            Location: "https://github.com/oissa1/macro-sync/releases/latest/download/MacroSync.apk",
+            Location: "https://github.com/oissa1/MacroSync/releases/latest/download/MacroSync.apk",
             "Cache-Control": "no-store",
           },
         });

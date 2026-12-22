@@ -105,7 +105,7 @@ export function createTestEnv(overrides?: Partial<Env>): Env {
     JWT_SECRET: "test-jwt-secret-0123456789abcdef0123456789abcdef",
     GOOGLE_CLIENT_ID: "test-google-client-id.apps.googleusercontent.com",
     GOOGLE_CLIENT_SECRET: "test-google-client-secret",
-    MCP_PUBLIC_URL: "https://macro-sync.example.workers.dev",
+    MCP_PUBLIC_URL: "https://macrosync.example.workers.dev",
     ...overrides,
   };
 }

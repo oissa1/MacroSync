@@ -553,7 +553,7 @@ function renderConsentPage(opts: {
       <h1 style="margin:0">Authorize MacroSync</h1>
     </div>
     <p class="subtitle">
-      <strong>${escapeHtml(opts.clientName)}</strong> wants to connect to your Macro-Sync MCP server.
+      <strong>${escapeHtml(opts.clientName)}</strong> wants to connect to your MacroSync MCP server.
     </p>
     <div class="account-bar">
       <span>Signed in as ${escapeHtml(displayName)} (${escapeHtml(opts.userEmail)})</span>

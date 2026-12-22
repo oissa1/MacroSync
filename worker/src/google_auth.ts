@@ -180,7 +180,7 @@ function renderHtmlPage(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${escapeHtml(title)} — Macro-Sync</title>
+  <title>${escapeHtml(title)} — MacroSync</title>
   <style>
     :root { color-scheme: light dark; }
     body {
@@ -526,7 +526,7 @@ export async function handleGoogleCallback(request: Request, env: Env): Promise<
     logWarn("google_signin_email_blocked", { email });
     return renderHtmlError(
       "Access Denied",
-      `The account ${email} is not authorized to access this Macro-Sync server.`,
+      `The account ${email} is not authorized to access this MacroSync server.`,
       403,
       [clearCookie(OAUTH_STATE_COOKIE)],
     );
@@ -616,7 +616,7 @@ export async function handleGoogleCallback(request: Request, env: Env): Promise<
     const displayUser = user.name ? `${user.name} (${user.email})` : user.email;
     return renderHtmlPage(
       "Signed In",
-      `You are signed in to Macro-Sync as ${displayUser}. You can close this tab or continue authorizing your client.`,
+      `You are signed in to MacroSync as ${displayUser}. You can close this tab or continue authorizing your client.`,
       200,
       [sessionCookie, clearStateCookie],
     );

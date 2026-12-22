@@ -198,7 +198,7 @@ class SettingsStore(context: Context) {
                 return "Server URL is required."
             }
             val parsed = normalized.toHttpUrlOrNull()
-                ?: return "Enter a valid URL (e.g. https://macro-sync.example.workers.dev)."
+                ?: return "Enter a valid URL (e.g. https://macrosync.example.workers.dev)."
             val host = parsed.host
             if (host.isBlank()) {
                 return "Server URL must include a valid host."
