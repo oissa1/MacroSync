@@ -1,6 +1,6 @@
 import { escapeHtml } from "./http";
 
-const GITHUB_URL = "https://github.com/oissa1/MacroSync";
+const GITHUB_URL = "https://github.com/oissa1/macro-sync";
 const MCP_ENDPOINT_URL = "https://macros.omarissa.dev/mcp";
 
 interface PageOptions {
