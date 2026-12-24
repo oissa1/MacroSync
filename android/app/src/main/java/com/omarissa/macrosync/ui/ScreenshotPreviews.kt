@@ -42,6 +42,7 @@ import com.omarissa.macrosync.health.HealthConnectAvailability
 import com.omarissa.macrosync.health.HealthConnectHelper
 import com.omarissa.macrosync.health.PermissionSummary
 import com.omarissa.macrosync.ui.theme.MacroSyncTheme
+import com.omarissa.macrosync.ui.theme.SyncPrimaryBrand
 
 private const val SAMPLE_WEIGHT_KG = 172.4 / 2.20462262
 
@@ -212,7 +213,11 @@ fun MacroSyncHomeScreenshotPreview() {
                 )
             },
             floatingActionButton = {
-                FloatingActionButton(onClick = {}) {
+                FloatingActionButton(
+                    onClick = {},
+                    containerColor = SyncPrimaryBrand,
+                    contentColor = Color.White
+                ) {
                     Icon(
                         imageVector = Icons.Default.Add,
                         contentDescription = "Quick add meal"

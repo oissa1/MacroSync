@@ -497,30 +497,30 @@ function renderConsentPage(opts: {
   <link rel="icon" type="image/png" href="/favicon.png" />
   <link rel="apple-touch-icon" href="/icon-192.png" />
   <style>
-    :root { color-scheme: light dark; }
+    :root { color-scheme: dark; }
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      margin: 0; padding: 24px; background: #0f172a; color: #e2e8f0;
+      margin: 0; padding: 24px; background: #121212; color: #f2f2f2;
       display: flex; align-items: center; justify-content: center; min-height: 100vh;
     }
     .card {
-      width: 100%; max-width: 460px; background: #1e293b; border: 1px solid #334155;
-      border-radius: 14px; padding: 28px; box-shadow: 0 20px 50px rgba(0,0,0,0.4);
+      width: 100%; max-width: 460px; background: #1c1c1e; border: 1px solid #2a2a2f;
+      border-radius: 14px; padding: 28px; box-shadow: 0 20px 50px rgba(0,0,0,0.45);
     }
-    h1 { margin: 0 0 8px; font-size: 22px; color: #f8fafc; }
-    .subtitle { margin: 0 0 14px; font-size: 14px; color: #94a3b8; line-height: 1.5; }
+    h1 { margin: 0 0 8px; font-size: 22px; color: #f2f2f2; }
+    .subtitle { margin: 0 0 14px; font-size: 14px; color: #a1a1aa; line-height: 1.5; }
     .account-bar {
       display: flex; align-items: center; justify-content: space-between; gap: 10px;
-      padding: 10px 12px; border-radius: 10px; background: #0f172a; border: 1px solid #334155;
-      font-size: 13px; color: #cbd5e1; margin-bottom: 14px; flex-wrap: wrap;
+      padding: 10px 12px; border-radius: 10px; background: #26262a; border: 1px solid #34343a;
+      font-size: 13px; color: #e4e4e7; margin-bottom: 14px; flex-wrap: wrap;
     }
-    .account-bar a { color: #38bdf8; text-decoration: none; font-weight: 600; white-space: nowrap; }
+    .account-bar a { color: #86d96b; text-decoration: none; font-weight: 600; white-space: nowrap; }
     .account-bar a:hover { text-decoration: underline; }
     .badge {
       display: inline-block; font-size: 12px; font-weight: 600; padding: 4px 10px;
       border-radius: 999px; margin-bottom: 16px;
     }
-    .badge-trusted { background: #064e3b; color: #6ee7b7; border: 1px solid #047857; }
+    .badge-trusted { background: #1a2b16; color: #86d96b; border: 1px solid #3b762c; }
     .badge-warn { background: #78350f; color: #fcd34d; border: 1px solid #b45309; }
     .error-banner {
       background: #7f1d1d; color: #fecaca; border: 1px solid #b91c1c;
@@ -529,21 +529,22 @@ function renderConsentPage(opts: {
     .scopes { display: flex; flex-direction: column; gap: 10px; margin: 16px 0 20px; }
     .scope-item {
       display: flex; gap: 10px; align-items: flex-start; padding: 12px;
-      background: #0f172a; border: 1px solid #334155; border-radius: 10px; cursor: pointer;
+      background: #26262a; border: 1px solid #34343a; border-radius: 10px; cursor: pointer;
     }
-    .scope-title { font-size: 14px; font-weight: 600; color: #f1f5f9; }
-    .scope-title code { font-size: 12px; color: #38bdf8; margin-left: 4px; }
-    .scope-desc { font-size: 12px; color: #94a3b8; margin-top: 4px; line-height: 1.4; }
+    .scope-item input { accent-color: #3b762c; }
+    .scope-title { font-size: 14px; font-weight: 600; color: #f2f2f2; }
+    .scope-title code { font-size: 12px; color: #86d96b; margin-left: 4px; }
+    .scope-desc { font-size: 12px; color: #a1a1aa; margin-top: 4px; line-height: 1.4; }
     .actions { display: flex; gap: 10px; margin-top: 20px; }
     button {
       flex: 1; padding: 11px 16px; border-radius: 8px; font-size: 14px; font-weight: 600;
       border: none; cursor: pointer;
     }
-    .btn-approve { background: #2563eb; color: #ffffff; }
-    .btn-approve:hover { background: #1d4ed8; }
-    .btn-deny { background: #334155; color: #e2e8f0; }
-    .btn-deny:hover { background: #475569; }
-    .redirect-note { margin-top: 14px; font-size: 11px; color: #64748b; word-break: break-all; }
+    .btn-approve { background: #3b762c; color: #ffffff; }
+    .btn-approve:hover { background: #468a35; }
+    .btn-deny { background: #26262a; color: #f2f2f2; }
+    .btn-deny:hover { background: #34343a; }
+    .redirect-note { margin-top: 14px; font-size: 11px; color: #71717a; word-break: break-all; }
   </style>
 </head>
 <body>

@@ -125,6 +125,8 @@ import com.omarissa.macrosync.health.HealthConnectAvailability
 import com.omarissa.macrosync.health.HealthConnectHelper
 import com.omarissa.macrosync.health.HealthConnectMappers
 import com.omarissa.macrosync.ui.theme.MacroSyncTheme
+import com.omarissa.macrosync.ui.theme.SyncPrimaryBrand
+import com.omarissa.macrosync.ui.theme.syncPrimaryButtonColors
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -285,7 +287,9 @@ private fun MacroSyncScreen(
                     onClick = {
                         showQuickAddSheet = true
                         viewModel.loadSavedMeals()
-                    }
+                    },
+                    containerColor = SyncPrimaryBrand,
+                    contentColor = Color.White
                 ) {
                     Icon(
                         imageVector = Icons.Default.Add,
@@ -1041,7 +1045,8 @@ internal fun SettingsContent(
                         ) {
                             Button(
                                 onClick = onGrantPermissions,
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = syncPrimaryButtonColors()
                             ) {
                                 Text("Grant Permissions")
                             }
@@ -1134,18 +1139,19 @@ private fun SetupBannerCard(
                 Text(
                     text = "Sign in with Google to sync your daily macros and Health Connect.",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                    color = MaterialTheme.colorScheme.onSurface
                 )
                 Button(
                     onClick = onSignInClick,
                     enabled = !state.isSigningIn,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = syncPrimaryButtonColors()
                 ) {
                     if (state.isSigningIn) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(16.dp),
                             strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary
+                            color = Color.White
                         )
                     } else {
                         Icon(
@@ -1171,12 +1177,13 @@ private fun SetupBannerCard(
                 Text(
                     text = permPrompt,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                    color = MaterialTheme.colorScheme.onSurface
                 )
                 if (state.availability == HealthConnectAvailability.AVAILABLE) {
                     Button(
                         onClick = onGrantPermissions,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = syncPrimaryButtonColors()
                     ) {
                         Text("Grant Health Connect Permissions")
                     }
@@ -1210,12 +1217,12 @@ private fun QuickStartBannerCard(
             Text(
                 text = "• Enable Nutrition & Weight (Read & Write) inside MacroFactor → More → Integrations → Health Connect.",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSecondaryContainer
+                color = MaterialTheme.colorScheme.onSurface
             )
             Text(
                 text = "• Use one logging source per day: MacroFactor won't merge Health Connect imports with food logged natively in MacroFactor on the same day.",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSecondaryContainer
+                color = MaterialTheme.colorScheme.onSurface
             )
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1526,7 +1533,7 @@ private fun FoodLogCard(
 
             Surface(
                 shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                color = MaterialTheme.colorScheme.surfaceVariant,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -2228,13 +2235,14 @@ internal fun QuickAddMealSheetContent(
                             }
                         },
                         enabled = canLog && !isLogging,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = syncPrimaryButtonColors()
                     ) {
                         if (isLogging) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(16.dp),
                                 strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.onPrimary
+                                color = Color.White
                             )
                             Spacer(modifier = Modifier.size(8.dp))
                             Text("Logging…")
@@ -2444,13 +2452,14 @@ internal fun QuickAddMealSheetContent(
                                 }
                             },
                             enabled = parsedAmount != null && effectiveScale > 0.0 && !isLogging,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = syncPrimaryButtonColors()
                         ) {
                             if (isLogging) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(16.dp),
                                     strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.onPrimary
+                                    color = Color.White
                                 )
                                 Spacer(modifier = Modifier.size(8.dp))
                                 Text("Logging…")
@@ -2628,19 +2637,19 @@ private fun macroAccentColors(): MacroPalette {
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     return if (isDark) {
         MacroPalette(
-            calories = Color(0xFF2DD4BF),
+            calories = Color(0xFF86D96B),
             protein = Color(0xFFF87171),
             carbs = Color(0xFF60A5FA),
             fat = Color(0xFFFBBF24),
-            fiber = Color(0xFF4ADE80)
+            fiber = Color(0xFFA3E635)
         )
     } else {
         MacroPalette(
-            calories = Color(0xFF0D9488),
+            calories = Color(0xFF3B762C),
             protein = Color(0xFFDC2626),
             carbs = Color(0xFF2563EB),
             fat = Color(0xFFD97706),
-            fiber = Color(0xFF16A34A)
+            fiber = Color(0xFF65A30D)
         )
     }
 }
@@ -3008,13 +3017,14 @@ private fun DailyTargetsBottomSheet(
                         }
                     },
                     enabled = canSave,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f),
+                    colors = syncPrimaryButtonColors()
                 ) {
                     if (isSaving) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(16.dp),
                             strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary
+                            color = Color.White
                         )
                     } else {
                         Text("Save")

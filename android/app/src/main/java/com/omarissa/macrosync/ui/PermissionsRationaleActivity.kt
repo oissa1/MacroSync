@@ -20,6 +20,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.omarissa.macrosync.ui.theme.MacroSyncTheme
+import com.omarissa.macrosync.ui.theme.syncPrimaryButtonColors
 
 class PermissionsRationaleActivity : ComponentActivity() {
 
@@ -68,7 +69,8 @@ class PermissionsRationaleActivity : ComponentActivity() {
 
                         Button(
                             onClick = { finish() },
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = syncPrimaryButtonColors()
                         ) {
                             Text("Close")
                         }

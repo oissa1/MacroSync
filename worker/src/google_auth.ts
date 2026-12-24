@@ -182,18 +182,18 @@ function renderHtmlPage(
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${escapeHtml(title)} — MacroSync</title>
   <style>
-    :root { color-scheme: light dark; }
+    :root { color-scheme: dark; }
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      margin: 0; padding: 24px; background: #0f172a; color: #e2e8f0;
+      margin: 0; padding: 24px; background: #121212; color: #f2f2f2;
       display: flex; align-items: center; justify-content: center; min-height: 100vh;
     }
     .card {
-      width: 100%; max-width: 440px; background: #1e293b; border: 1px solid #334155;
-      border-radius: 14px; padding: 28px; box-shadow: 0 20px 50px rgba(0,0,0,0.4);
+      width: 100%; max-width: 440px; background: #1c1c1e; border: 1px solid #2a2a2f;
+      border-radius: 14px; padding: 28px; box-shadow: 0 20px 50px rgba(0,0,0,0.45);
     }
-    h1 { margin: 0 0 10px; font-size: 20px; color: #f8fafc; }
-    p { margin: 0; font-size: 14px; color: #cbd5e1; line-height: 1.5; }
+    h1 { margin: 0 0 10px; font-size: 20px; color: #f2f2f2; }
+    p { margin: 0; font-size: 14px; color: #a1a1aa; line-height: 1.5; }
   </style>
 </head>
 <body>

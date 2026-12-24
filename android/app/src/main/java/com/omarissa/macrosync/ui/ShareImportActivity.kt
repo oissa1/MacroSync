@@ -38,6 +38,7 @@ import androidx.lifecycle.viewModelScope
 import com.omarissa.macrosync.data.ExportFileImporter
 import com.omarissa.macrosync.data.MacroFactorImportResult
 import com.omarissa.macrosync.ui.theme.MacroSyncTheme
+import com.omarissa.macrosync.ui.theme.syncPrimaryButtonColors
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -249,7 +250,8 @@ private fun ShareImportScreen(
                     }
                     Button(
                         onClick = onDone,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f),
+                        colors = syncPrimaryButtonColors()
                     ) {
                         Text("Done")
                     }

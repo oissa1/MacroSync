@@ -29,20 +29,22 @@ export function parseValidSupportUrl(raw?: string): string | null {
 
 const SHARED_STYLES = `
 :root {
-  --bg: #f6f9f9;
+  --bg: #f6f8f4;
   --surface: #ffffff;
-  --surface-tint: #ecf3f2;
-  --surface-dark: #0a1b1d;
-  --surface-dark-elevated: #12292c;
-  --ink: #0d1d1f;
-  --ink-muted: #425a5d;
-  --ink-on-dark: #edf6f5;
-  --ink-on-dark-muted: #9eb9bb;
-  --accent: #098273;
-  --accent-hover: #06695d;
-  --accent-bright: #19c2a8;
-  --border: #d7e4e3;
-  --border-dark: rgba(237, 246, 245, 0.14);
+  --surface-tint: #eaf1e6;
+  --surface-dark: #121212;
+  --surface-dark-elevated: #1c1c1e;
+  --surface-dark-control: #26262a;
+  --surface-dark-tint: #1a2b16;
+  --ink: #121a10;
+  --ink-muted: #485645;
+  --ink-on-dark: #f2f2f2;
+  --ink-on-dark-muted: #a1a1aa;
+  --accent: #3b762c;
+  --accent-hover: #2f6022;
+  --accent-bright: #86d96b;
+  --border: #d8e2d3;
+  --border-dark: rgba(242, 242, 242, 0.12);
   --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   --text-heading: clamp(1.5rem, 2.6vw, 2rem);
@@ -69,7 +71,7 @@ body {
   line-height: 1.6;
   color: var(--ink);
   background-color: var(--bg);
-  background-image: radial-gradient(70% 420px at 50% 0%, rgba(16, 185, 152, 0.15), rgba(0, 168, 181, 0.05) 48%, transparent 78%);
+  background-image: radial-gradient(70% 420px at 50% 0%, rgba(88, 148, 59, 0.16), rgba(52, 96, 40, 0.05) 48%, transparent 78%);
   background-repeat: no-repeat;
   overflow-x: hidden;
 }
@@ -116,7 +118,7 @@ a:focus-visible {
 }
 
 .site-header.is-scrolled {
-  background-color: rgba(246, 249, 249, 0.9);
+  background-color: rgba(246, 248, 244, 0.9);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   border-bottom-color: var(--border);
@@ -344,8 +346,8 @@ a:focus-visible {
   min-width: 96px;
   padding: 10px 16px;
   border-radius: 9px;
-  border: 1px solid rgba(25, 194, 168, 0.35);
-  background-color: rgba(25, 194, 168, 0.14);
+  border: 1px solid rgba(134, 217, 107, 0.35);
+  background-color: var(--surface-dark-tint);
   color: var(--ink-on-dark);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
@@ -356,7 +358,7 @@ a:focus-visible {
 
 .btn-copy:hover,
 .btn-copy:focus-visible {
-  background-color: rgba(25, 194, 168, 0.26);
+  background-color: rgba(134, 217, 107, 0.22);
   border-color: var(--accent-bright);
 }
 
@@ -376,7 +378,7 @@ a:focus-visible {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   padding: 4px;
   border-radius: 11px;
-  background-color: var(--surface-dark-elevated);
+  background-color: var(--surface-dark-control);
   border: 1px solid var(--border-dark);
   width: min(360px, 100%);
 }
@@ -435,7 +437,7 @@ a:focus-visible {
 }
 
 .setup-steps code {
-  background-color: rgba(237, 246, 245, 0.1);
+  background-color: var(--surface-dark-tint);
   color: var(--accent-bright);
 }
 
