@@ -2637,11 +2637,11 @@ private fun macroAccentColors(): MacroPalette {
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     return if (isDark) {
         MacroPalette(
-            calories = Color(0xFF86D96B),
+            calories = Color(0xFF4F8936),
             protein = Color(0xFFF87171),
             carbs = Color(0xFF60A5FA),
             fat = Color(0xFFFBBF24),
-            fiber = Color(0xFFA3E635)
+            fiber = Color(0xFF3A7344)
         )
     } else {
         MacroPalette(
@@ -2649,7 +2649,7 @@ private fun macroAccentColors(): MacroPalette {
             protein = Color(0xFFDC2626),
             carbs = Color(0xFF2563EB),
             fat = Color(0xFFD97706),
-            fiber = Color(0xFF65A30D)
+            fiber = Color(0xFF2D5D34)
         )
     }
 }
